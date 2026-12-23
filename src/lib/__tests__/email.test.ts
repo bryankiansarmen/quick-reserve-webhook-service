@@ -6,7 +6,12 @@ const { resendMock } = vi.hoisted(() => ({
 
 vi.mock('../resend', () => resendMock);
 
-import { sendBookingConfirmationEmail, sendCancellationEmails } from '../email';
+import {
+  sendBookingConfirmationEmail,
+  sendBookingRequestEmails,
+  sendCancellationEmails,
+  sendRequestClosedEmail,
+} from '../email';
 
 const send = vi.fn();
 const resendInstance = { emails: { send } };
@@ -213,6 +218,142 @@ describe('sendCancellationEmails', () => {
   });
 });
 
+const requestData = { ...data, respondBy: '2026-07-30T18:30:00.000Z' };
+
+const rejected = (message: string) => ({
+  data: null,
+  error: { message, statusCode: 422, name: 'validation_error' },
+});
+
+describe('sendBookingRequestEmails', () => {
+  beforeEach(() => resendMock.getResend.mockReturnValue(resendInstance));
+
+  it('returns false without sending when RESEND_API_KEY is not configured', async () => {
+    resendMock.getResend.mockReturnValue(null);
+
+    await expect(sendBookingRequestEmails(requestData)).resolves.toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('sends to the buyer and seller with per-recipient idempotency keys', async () => {
+    await expect(sendBookingRequestEmails(requestData)).resolves.toBe(true);
+
+    expect(send).toHaveBeenCalledTimes(2);
+    const [buyerCall, sellerCall] = send.mock.calls;
+    expect(buyerCall[0]).toMatchObject({
+      from: 'onboarding@resend.dev',
+      to: 'buyer@example.com',
+      subject: 'Booking request sent: Sunlit Photography Studio',
+    });
+    expect(buyerCall[1]).toEqual({ idempotencyKey: 'booking-request-buyer-booking-123' });
+    expect(sellerCall[0]).toMatchObject({
+      from: 'onboarding@resend.dev',
+      to: 'seller@example.com',
+      subject: 'New booking request: Sunlit Photography Studio',
+    });
+    expect(sellerCall[1]).toEqual({ idempotencyKey: 'booking-request-seller-booking-123' });
+  });
+
+  it.each(['html', 'text'])('tells the buyer about the hold in the %s body', async (part) => {
+    await sendBookingRequestEmails(requestData);
+
+    const body = send.mock.calls[0][0][part] as string;
+    expect(body).toContain(
+      'There is a hold on your card for $85.00. You will be charged only if the host accepts.'
+    );
+    expect(body).toMatch(/The host has until Jul 30, 2026, 6:30\sPM UTC to respond\./);
+    expect(body).toContain('booking-123');
+  });
+
+  it.each(['html', 'text'])('tells the seller the deadline in the %s body', async (part) => {
+    await sendBookingRequestEmails(requestData);
+
+    const body = send.mock.calls[1][0][part] as string;
+    expect(body).toMatch(
+      /Accept or decline it from your seller dashboard by Jul 30, 2026, 6:30\sPM UTC\./
+    );
+    expect(body).toContain('booking-123');
+  });
+
+  it('escapes names and titles in the HTML', async () => {
+    await sendBookingRequestEmails({
+      ...requestData,
+      buyerName: '<b>Buyer</b>',
+      sellerName: '<b>Seller</b>',
+      listingTitle: '<script>x</script>',
+    });
+
+    for (const [message] of send.mock.calls) {
+      expect(message.html).not.toMatch(/<b>|<script>/);
+      expect(message.html).toContain('&lt;script&gt;');
+    }
+  });
+
+  it.each([
+    ['buyer', 0],
+    ['seller', 1],
+  ])('throws a redacted error when the %s send fails', async (party, failing) => {
+    for (let i = 0; i < 2; i += 1) {
+      send.mockResolvedValueOnce(
+        i === failing ? rejected(`rejected ${party}@example.com`) : { data: { id: 'x' }, error: null }
+      );
+    }
+
+    const error = await sendBookingRequestEmails(requestData).catch((e: Error) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain(`${party} request email`);
+    expect((error as Error).message).not.toContain('@example.com');
+  });
+});
+
+describe('sendRequestClosedEmail', () => {
+  beforeEach(() => resendMock.getResend.mockReturnValue(resendInstance));
+
+  it('returns false without sending when RESEND_API_KEY is not configured', async () => {
+    resendMock.getResend.mockReturnValue(null);
+
+    await expect(sendRequestClosedEmail({ ...data, reason: 'declined' })).resolves.toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'declined' as const,
+      "The host couldn't accept your request. Your card was not charged and the hold will be released.",
+    ],
+    [
+      'expired' as const,
+      "The host didn't respond in time. Your card was not charged and the hold will be released.",
+    ],
+  ])('emails only the buyer when the request was %s', async (reason, message) => {
+    await expect(sendRequestClosedEmail({ ...data, reason })).resolves.toBe(true);
+
+    expect(send).toHaveBeenCalledTimes(1);
+    const [email, options] = send.mock.calls[0];
+    expect(email).toMatchObject({
+      from: 'onboarding@resend.dev',
+      to: 'buyer@example.com',
+      subject: 'Booking request closed: Sunlit Photography Studio',
+    });
+    expect(email.text).toContain(message);
+    expect(email.html).toContain(message.replace("'", '&#39;'));
+    expect(options).toEqual({ idempotencyKey: 'booking-request-closed-booking-123' });
+  });
+
+  it('throws a redacted error when the send fails', async () => {
+    send.mockResolvedValueOnce(rejected('rejected buyer@example.com'));
+
+    const error = await sendRequestClosedEmail({ ...data, reason: 'expired' }).catch(
+      (e: Error) => e
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('request closed email');
+    expect((error as Error).message).not.toContain('@example.com');
+  });
+});
+
 describe('email logging', () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -222,10 +363,14 @@ describe('email logging', () => {
 
     await sendBookingConfirmationEmail(data);
     await sendCancellationEmails(cancellationData);
+    await sendBookingRequestEmails(requestData);
+    await sendRequestClosedEmail({ ...data, reason: 'expired' });
 
     const logged = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
     expect(logged).toContain('email.booking_confirmation_sent');
     expect(logged).toContain('email.booking_cancellation_sent');
+    expect(logged).toContain('email.booking_request_sent');
+    expect(logged).toContain('email.booking_request_closed_sent');
     expect(logged).not.toContain('buyer@example.com');
     expect(logged).not.toContain('seller@example.com');
   });
