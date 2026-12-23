@@ -40,47 +40,34 @@ interface FakeSupabase {
 
 const BOOKING_ROW = {
   id: BOOKING_ID,
-  slot_id: SLOT_ID,
-  buyer_id: BUYER_ID,
-  listing_id: 'listing-7',
+  status: 'confirmed',
   amount_cents: 8500,
+  buyer_id: BUYER_ID,
+  slot: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
+  buyer: { full_name: 'Buyer User' },
+  listing: {
+    title: 'Sunlit Photography Studio',
+    seller_id: SELLER_ID,
+    seller: { full_name: 'Seller User' },
+  },
 };
 
 /**
  * Tables expose `select` only: `confirm_booking` owns every write, so a direct
- * update by the handler fails the request.
+ * update by the handler fails the request. The only table read is `bookings`,
+ * with its slot, profiles and listing embedded.
  */
 function createFakeSupabase(options: {
   rpcResult: { data: unknown; error: { message: string } | null };
   bookingResult?: QueryResult<typeof BOOKING_ROW>;
-  listingResult?: { data: { title: string; seller_id: string } | null; error: { message: string } | null };
-  slotFetchResult?: { data: { start_time: string; end_time: string } | null; error: { message: string } | null };
-  buyerProfileResult?: { data: { full_name: string } | null; error: { message: string } | null };
-  sellerProfileResult?: { data: { full_name: string } | null; error: { message: string } | null };
-  buyerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string } | null };
-  sellerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string } | null };
+  buyerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string; status?: number } | null };
+  sellerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string; status?: number } | null };
 }): FakeSupabase {
   const rpc = vi.fn().mockResolvedValue(options.rpcResult);
   const bookingLookup = vi.fn(() => ({
-    single: vi.fn().mockResolvedValue(options.bookingResult ?? { data: BOOKING_ROW, error: null }),
+    maybeSingle: vi.fn().mockResolvedValue(options.bookingResult ?? { data: BOOKING_ROW, error: null }),
   }));
 
-  const listingResult = options.listingResult ?? {
-    data: { title: 'Sunlit Photography Studio', seller_id: SELLER_ID },
-    error: null,
-  };
-  const slotFetchResult = options.slotFetchResult ?? {
-    data: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
-    error: null,
-  };
-  const buyerProfileResult = options.buyerProfileResult ?? {
-    data: { full_name: 'Buyer User' },
-    error: null,
-  };
-  const sellerProfileResult = options.sellerProfileResult ?? {
-    data: { full_name: 'Seller User' },
-    error: null,
-  };
   const buyerUserResult = options.buyerUserResult ?? {
     data: { user: { email: 'buyer@example.com' } },
     error: null,
@@ -93,35 +80,6 @@ function createFakeSupabase(options: {
   const from = vi.fn((table: string) => {
     if (table === 'bookings') {
       return { select: vi.fn(() => ({ eq: bookingLookup })) };
-    }
-    if (table === 'availability_slots') {
-      return {
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            single: vi.fn().mockResolvedValue(slotFetchResult),
-          })),
-        })),
-      };
-    }
-    if (table === 'listings') {
-      return {
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            single: vi.fn().mockResolvedValue(listingResult),
-          })),
-        })),
-      };
-    }
-    if (table === 'profiles') {
-      return {
-        select: vi.fn(() => ({
-          eq: vi.fn((_column: string, id: string) => ({
-            single: vi.fn().mockResolvedValue(
-              String(id) === BUYER_ID ? buyerProfileResult : sellerProfileResult
-            ),
-          })),
-        })),
-      };
     }
     throw new Error(`Unexpected table queried by handler: ${table}`);
   });
@@ -450,6 +408,23 @@ describe('POST /webhooks/stripe', () => {
       expect(res.status).toBe(500);
       expect(fake.bookingLookup).toHaveBeenCalledTimes(1);
       expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+    });
+
+    it('returns 500 when the auth service fails, and the redelivery sends the email', async () => {
+      const fake = useSupabase({
+        rpcResult: rpcOutcome('confirmed'),
+        sellerUserResult: { data: { user: null }, error: { message: 'upstream unavailable', status: 500 } },
+      });
+      const failed = await postSucceeded();
+
+      const healthy = useSupabase({ rpcResult: rpcOutcome('already_confirmed') });
+      const retry = await postSucceeded();
+
+      expect(fake.rpc).toHaveBeenCalledTimes(1);
+      expect(healthy.rpc).toHaveBeenCalledTimes(1);
+      expect(failed.status).toBe(500);
+      expect(retry.status).toBe(200);
+      expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
     });
 
     it('returns 500 when the confirmation email fails to send', async () => {

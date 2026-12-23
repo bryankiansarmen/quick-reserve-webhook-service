@@ -23,8 +23,9 @@ interface BookingRow {
   status: string;
   amount_cents: number;
   buyer_id: string;
-  listing_id: string;
-  slot_id: string;
+  slot: { start_time: string; end_time: string } | null;
+  buyer: { full_name: string } | null;
+  listing: { title: string; seller_id: string; seller: { full_name: string } | null } | null;
 }
 
 interface FakeSupabase {
@@ -33,33 +34,18 @@ interface FakeSupabase {
   getUserById: ReturnType<typeof vi.fn>;
 }
 
+type AuthResult = {
+  data: { user: { email: string } | null } | null;
+  error: { message: string; status?: number } | null;
+};
+
 function createFakeSupabase(options: {
   bookingResult: { data: BookingRow | null; error: { message: string } | null };
-  listingResult?: { data: { title: string; seller_id: string } | null; error: { message: string } | null };
-  slotResult?: { data: { start_time: string; end_time: string } | null; error: { message: string } | null };
-  buyerProfileResult?: { data: { full_name: string } | null; error: { message: string } | null };
-  sellerProfileResult?: { data: { full_name: string } | null; error: { message: string } | null };
-  buyerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string } | null };
-  sellerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string } | null };
+  buyerUserResult?: AuthResult;
+  sellerUserResult?: AuthResult;
 }): FakeSupabase {
   const fromCalls: string[] = [];
 
-  const listingResult = options.listingResult ?? {
-    data: { title: 'Sunlit Photography Studio', seller_id: SELLER_ID },
-    error: null,
-  };
-  const slotResult = options.slotResult ?? {
-    data: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
-    error: null,
-  };
-  const buyerProfileResult = options.buyerProfileResult ?? {
-    data: { full_name: 'Buyer User' },
-    error: null,
-  };
-  const sellerProfileResult = options.sellerProfileResult ?? {
-    data: { full_name: 'Seller User' },
-    error: null,
-  };
   const buyerUserResult = options.buyerUserResult ?? {
     data: { user: { email: 'buyer@example.com' } },
     error: null,
@@ -71,33 +57,14 @@ function createFakeSupabase(options: {
 
   const from = vi.fn((table: string) => {
     fromCalls.push(table);
-    const select = vi.fn(() => ({
-      eq: vi.fn(() => ({
-        single: vi.fn(() => {
-          if (table === 'bookings') return Promise.resolve(options.bookingResult);
-          if (table === 'listings') return Promise.resolve(listingResult);
-          if (table === 'availability_slots') return Promise.resolve(slotResult);
-          if (table === 'profiles') {
-            // Distinguished by the id passed to eq, resolved by call site below.
-            return Promise.resolve(buyerProfileResult);
-          }
-          throw new Error(`Unexpected select table: ${table}`);
-        }),
-      })),
-    }));
-
-    if (table === 'profiles') {
-      return {
-        select: vi.fn(() => ({
-          eq: vi.fn((_column: string, id: string) => ({
-            single: vi.fn().mockResolvedValue(
-              String(id) === BUYER_ID ? buyerProfileResult : sellerProfileResult
-            ),
-          })),
-        })),
-      };
+    if (table !== 'bookings') {
+      throw new Error(`Unexpected select table: ${table}`);
     }
-    return { select };
+    return {
+      select: vi.fn(() => ({
+        eq: vi.fn(() => ({ maybeSingle: vi.fn(() => Promise.resolve(options.bookingResult)) })),
+      })),
+    };
   });
 
   const getUserById = vi.fn((id: string) => {
@@ -116,8 +83,13 @@ function cancelledBooking(): { data: BookingRow; error: null } {
       status: 'cancelled',
       amount_cents: 8500,
       buyer_id: BUYER_ID,
-      listing_id: 'listing-7',
-      slot_id: 'slot-5',
+      slot: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
+      buyer: { full_name: 'Buyer User' },
+      listing: {
+        title: 'Sunlit Photography Studio',
+        seller_id: SELLER_ID,
+        seller: { full_name: 'Seller User' },
+      },
     },
     error: null,
   };
@@ -205,10 +177,39 @@ describe('POST /notifications/booking-cancelled', () => {
   });
 });
 
+describe('POST /notifications/booking-cancelled, lookup failures', () => {
+  it('returns 500, not an unhandled rejection, when the booking lookup fails', async () => {
+    const fake = createFakeSupabase({
+      bookingResult: { data: null, error: { message: 'connection reset' } },
+    });
+    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
+
+    const res = await postCancellation({ bookingId: BOOKING_ID, cancelledBy: 'buyer' }, TOKEN);
+
+    expect(res.status).toBe(500);
+    expect(res.body.error.code).toBe('INTERNAL_ERROR');
+    expect(emailMock.sendCancellationEmails).not.toHaveBeenCalled();
+  });
+
+  it('returns 500 when the auth service fails with a 500', async () => {
+    const fake = createFakeSupabase({
+      bookingResult: cancelledBooking(),
+      sellerUserResult: { data: { user: null }, error: { message: 'upstream unavailable', status: 500 } },
+    });
+    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
+
+    const res = await postCancellation({ bookingId: BOOKING_ID, cancelledBy: 'buyer' }, TOKEN);
+
+    expect(res.status).toBe(500);
+    expect(res.body.error.code).toBe('INTERNAL_ERROR');
+    expect(emailMock.sendCancellationEmails).not.toHaveBeenCalled();
+  });
+});
+
 describe('handleBookingCancelled', () => {
   it('skips without throwing when the booking is missing', async () => {
     const fake = createFakeSupabase({
-      bookingResult: { data: null, error: { message: 'No rows found' } },
+      bookingResult: { data: null, error: null },
     });
 
     await expect(

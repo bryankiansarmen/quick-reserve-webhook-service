@@ -2,7 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
 
 import { log } from '../../lib/log';
-import { sendBookingConfirmation, type ConfirmedBooking } from './bookingConfirmed';
+import { sendBookingConfirmation } from './bookingConfirmed';
 
 /** Refund statuses that mean the money is returned or on its way. */
 const ACCEPTED_REFUND_STATUSES = ['succeeded', 'pending', 'requires_action'];
@@ -41,7 +41,7 @@ export async function handlePaymentIntentSucceeded(
   switch (outcome) {
     case 'confirmed':
     case 'already_confirmed':
-      await sendBookingConfirmation(await loadBooking(bookingId, supabase), supabase);
+      await sendBookingConfirmation(bookingId, supabase);
       log('info', outcome === 'confirmed' ? 'webhook.booking_confirmed' : 'webhook.idempotent', {
         paymentIntentId,
         bookingId,
@@ -79,20 +79,6 @@ async function confirmBooking(
   }
 
   return { outcome: result.outcome, bookingId: result.booking_id };
-}
-
-async function loadBooking(bookingId: string, supabase: SupabaseClient): Promise<ConfirmedBooking> {
-  const { data, error } = await supabase
-    .from('bookings')
-    .select('id, slot_id, buyer_id, listing_id, amount_cents')
-    .eq('id', bookingId)
-    .single();
-
-  if (error || !data) {
-    throw new Error(`Failed to load booking ${bookingId}: ${error?.message ?? 'no row returned'}`);
-  }
-
-  return data as ConfirmedBooking;
 }
 
 /**
