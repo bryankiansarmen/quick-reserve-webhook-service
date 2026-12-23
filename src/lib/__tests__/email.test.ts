@@ -330,10 +330,9 @@ describe('sendRequestClosedEmail', () => {
       'payment_failed' as const,
       "We couldn't complete the payment before the card hold expired. Your card was not charged and the hold will be released.",
     ],
-  ])('emails only the buyer when the reason is %s', async (reason, message) => {
+  ])('emails the buyer when the reason is %s', async (reason, message) => {
     await expect(sendRequestClosedEmail({ ...data, reason })).resolves.toBe(true);
 
-    expect(send).toHaveBeenCalledTimes(1);
     const [email, options] = send.mock.calls[0];
     expect(email).toMatchObject({
       from: 'onboarding@resend.dev',
@@ -343,6 +342,77 @@ describe('sendRequestClosedEmail', () => {
     expect(email.text).toContain(message);
     expect(email.html).toContain(message.replace("'", '&#39;'));
     expect(options).toEqual({ idempotencyKey: 'booking-request-closed-booking-123' });
+  });
+
+  it.each(['declined', 'expired'] as const)(
+    'emails only the buyer when the reason is %s',
+    async (reason) => {
+      await sendRequestClosedEmail({ ...data, reason });
+
+      expect(send).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  describe('when the reason is payment_failed', () => {
+    const unpaid = { ...data, reason: 'payment_failed' as const };
+
+    it('also emails the seller, with their own idempotency key', async () => {
+      await expect(sendRequestClosedEmail(unpaid)).resolves.toBe(true);
+
+      expect(send).toHaveBeenCalledTimes(2);
+      const [buyerCall, sellerCall] = send.mock.calls;
+      expect(buyerCall[0]).toMatchObject({ to: 'buyer@example.com' });
+      expect(buyerCall[1]).toEqual({ idempotencyKey: 'booking-request-closed-booking-123' });
+      expect(sellerCall[0]).toMatchObject({
+        from: 'onboarding@resend.dev',
+        to: 'seller@example.com',
+        subject: 'Booking not confirmed: Sunlit Photography Studio',
+      });
+      expect(sellerCall[1]).toEqual({
+        idempotencyKey: 'booking-request-unpaid-seller-booking-123',
+      });
+    });
+
+    it('tells the seller the booking is not confirmed', async () => {
+      await sendRequestClosedEmail(unpaid);
+
+      const { text, html } = send.mock.calls[1][0];
+      expect(text).toContain(
+        "You accepted Buyer User's request, but the payment couldn't be completed, so the booking is not confirmed. The buyer was not charged."
+      );
+      expect(html).toContain(
+        'You accepted Buyer User&#39;s request, but the payment couldn&#39;t be completed, so the booking is not confirmed. The buyer was not charged.'
+      );
+      expect(text).toContain('booking-123');
+    });
+
+    it('escapes the buyer name in the seller email', async () => {
+      await sendRequestClosedEmail({ ...unpaid, buyerName: '<script>x</script>' });
+
+      const { html } = send.mock.calls[1][0];
+      expect(html).not.toContain('<script>');
+      expect(html).toContain('&lt;script&gt;');
+    });
+
+    it.each([
+      ['buyer', 0],
+      ['seller', 1],
+    ])('sends both, then throws a redacted error when the %s send fails', async (party, failing) => {
+      for (let i = 0; i < 2; i += 1) {
+        send.mockResolvedValueOnce(
+          i === failing
+            ? rejected(`rejected ${party}@example.com`)
+            : { data: { id: 'x' }, error: null }
+        );
+      }
+
+      const error = await sendRequestClosedEmail(unpaid).catch((e: Error) => e);
+
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain(party);
+      expect((error as Error).message).not.toContain('@example.com');
+    });
   });
 
   it('throws a redacted error when the send fails', async () => {

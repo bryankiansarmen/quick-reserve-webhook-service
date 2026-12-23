@@ -391,8 +391,11 @@ const REQUEST_CLOSED_MESSAGES = {
 
 /**
  * Tell the Buyer that their request was declined, went unanswered, or was
- * accepted but could not be charged. Same contract as
- * `sendBookingRequestEmails`, for one recipient.
+ * accepted but could not be charged. When the Seller had accepted it, they are
+ * told too, since they are otherwise left expecting a booking.
+ *
+ * Same contract as `sendBookingRequestEmails`: both emails are sent before
+ * either failure is thrown, and repeats are deduped by the idempotency keys.
  */
 export async function sendRequestClosedEmail(
   data: BookingConfirmationEmailData & { reason: 'declined' | 'expired' | 'payment_failed' }
@@ -403,10 +406,11 @@ export async function sendRequestClosedEmail(
     return false;
   }
 
+  const from = process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL;
   const message = REQUEST_CLOSED_MESSAGES[data.reason];
-  const { error } = await resend.emails.send(
+  const sendToBuyer = resend.emails.send(
     {
-      from: process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+      from,
       subject: `Booking request closed: ${data.listingTitle}`,
       to: data.buyerEmail,
       html: buildRequestHtml(data, {
@@ -419,8 +423,36 @@ export async function sendRequestClosedEmail(
     { idempotencyKey: `booking-request-closed-${data.bookingId}` }
   );
 
-  if (error) {
-    throw new Error(`Failed to send request closed email: ${redactEmails(error.message)}`);
+  // The buyer was not charged: this email is sent only after the payment
+  // intent was cancelled.
+  const sellerMessage = `You accepted ${data.buyerName}'s request, but the payment couldn't be completed, so the booking is not confirmed. The buyer was not charged.`;
+  const sendToSeller =
+    data.reason === 'payment_failed'
+      ? resend.emails.send(
+          {
+            from,
+            subject: `Booking not confirmed: ${data.listingTitle}`,
+            to: data.sellerEmail,
+            html: buildRequestHtml(data, {
+              heading: 'Booking not confirmed',
+              name: data.sellerName,
+              paragraphs: [sellerMessage],
+            }),
+            text: `${sellerMessage} Listing: ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
+          },
+          { idempotencyKey: `booking-request-unpaid-seller-${data.bookingId}` }
+        )
+      : Promise.resolve(null);
+
+  const [buyerResult, sellerResult] = await Promise.all([sendToBuyer, sendToSeller]);
+
+  if (buyerResult.error) {
+    throw new Error(`Failed to send buyer request closed email: ${redactEmails(buyerResult.error.message)}`);
+  }
+  if (sellerResult?.error) {
+    throw new Error(
+      `Failed to send seller unpaid request email: ${redactEmails(sellerResult.error.message)}`
+    );
   }
 
   log('info', 'email.booking_request_closed_sent', {
