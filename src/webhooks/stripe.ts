@@ -1,10 +1,13 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
 
 import { getStripe } from '../lib/stripe';
 import { getSupabase } from '../lib/supabase';
 import { log } from '../lib/log';
 import type { RawBodyRequest } from '../types';
+import { handlePaymentIntentAuthorized } from './handlers/paymentIntentAuthorized';
+import { handlePaymentIntentCanceled } from './handlers/paymentIntentCanceled';
 import { handlePaymentIntentSucceeded } from './handlers/paymentIntentSucceeded';
 import { handlePaymentIntentFailed } from './handlers/paymentIntentFailed';
 
@@ -12,7 +15,7 @@ const router = Router();
 
 // `POST /webhooks/stripe` — Stripe-initiated only.
 // Every failure returns non-2xx so Stripe retries; redeliveries are safe
-// because the `confirm_booking` database function is idempotent (see handler).
+// because the database functions the handlers call are idempotent (see handlers).
 router.post('/stripe', async (req, res) => {
   const rawBody = (req as RawBodyRequest).rawBody;
   const signature = req.header('stripe-signature');
@@ -61,15 +64,21 @@ router.post('/stripe', async (req, res) => {
   try {
     switch (event.type) {
       case 'payment_intent.succeeded': {
-        const supabase = getSupabase();
-        if (!supabase) {
-          log('error', 'webhook.supabase_unconfigured', {});
-          res.status(500).json({
-            error: { code: 'INTERNAL_ERROR', message: 'Database is not configured' },
-          });
-          return;
-        }
+        const supabase = getSupabaseOrRespond(res);
+        if (!supabase) return;
         await handlePaymentIntentSucceeded(event, supabase, stripe);
+        break;
+      }
+      case 'payment_intent.amount_capturable_updated': {
+        const supabase = getSupabaseOrRespond(res);
+        if (!supabase) return;
+        await handlePaymentIntentAuthorized(event, supabase, stripe);
+        break;
+      }
+      case 'payment_intent.canceled': {
+        const supabase = getSupabaseOrRespond(res);
+        if (!supabase) return;
+        await handlePaymentIntentCanceled(event, supabase);
         break;
       }
       case 'payment_intent.payment_failed':
@@ -89,5 +98,17 @@ router.post('/stripe', async (req, res) => {
     });
   }
 });
+
+/** The Supabase client, or null after answering 500 because it is not configured. */
+function getSupabaseOrRespond(res: Response): SupabaseClient | null {
+  const supabase = getSupabase();
+  if (!supabase) {
+    log('error', 'webhook.supabase_unconfigured', {});
+    res.status(500).json({
+      error: { code: 'INTERNAL_ERROR', message: 'Database is not configured' },
+    });
+  }
+  return supabase;
+}
 
 export { router as stripeRouter };

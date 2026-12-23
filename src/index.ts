@@ -1,7 +1,10 @@
 import dotenv from 'dotenv';
 
 import { createApp } from './app';
+import { releaseHolds, startReleaseHolds } from './jobs/releaseHolds';
 import { log } from './lib/log';
+import { getStripe } from './lib/stripe';
+import { getSupabase } from './lib/supabase';
 
 dotenv.config();
 dotenv.config({ path: '.env.local' });
@@ -29,9 +32,18 @@ const app = createApp();
 const port = process.env.PORT || 4000;
 
 // Start server with error handling
+let stopReleaseHolds: () => void = () => {};
+
 const server = app
   .listen(port, () => {
     log('info', 'server.started', { port });
+    const supabase = getSupabase();
+    const stripe = getStripe();
+    if (supabase && stripe) {
+      stopReleaseHolds = startReleaseHolds(() => releaseHolds(supabase, stripe));
+    } else {
+      log('warn', 'holds.sweep_not_started', { supabase: Boolean(supabase), stripe: Boolean(stripe) });
+    }
   })
   .on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
@@ -45,6 +57,8 @@ const server = app
 // Graceful shutdown
 const shutdown = (): void => {
   log('info', 'server.shutdown', {});
+  // An interrupted sweep is safe: the next run repeats it.
+  stopReleaseHolds();
   server.close(() => {
     log('info', 'server.closed', {});
     process.exit(0);

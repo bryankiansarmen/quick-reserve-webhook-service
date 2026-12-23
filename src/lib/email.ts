@@ -279,3 +279,154 @@ export async function sendBookingConfirmationEmail(
 
   return true;
 }
+
+/** Shared layout of the request emails. Escapes everything it is given. */
+function buildRequestHtml(
+  data: BookingConfirmationEmailData,
+  content: { heading: string; name: string; paragraphs: string[] }
+): string {
+  const rows = [
+    ['Listing', data.listingTitle],
+    ['Start', `${formatSlotTime(data.slotStart)} UTC`],
+    ['End', `${formatSlotTime(data.slotEnd)} UTC`],
+    ['Total', formatAmount(data.amountCents)],
+    ['Booking ref', data.bookingId],
+  ]
+    .map(
+      ([label, value]) =>
+        `<tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">${label}</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(value)}</td></tr>`
+    )
+    .join('');
+  const paragraphs = content.paragraphs.map((text) => `<p>${escapeHtml(text)}</p>`).join('');
+  return `
+    <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;">
+      <h1 style="color: #4f46e5;">${escapeHtml(content.heading)}</h1>
+      <p>Hi ${escapeHtml(content.name)},</p>
+      ${paragraphs}
+      <table style="border-collapse: collapse; margin: 16px 0; width: 100%;">${rows}</table>
+    </div>
+  `;
+}
+
+/**
+ * Tell the Buyer that their request was sent and their card has a hold, and
+ * the Seller that a request needs an answer by `respondBy`.
+ *
+ * Same contract as `sendBookingConfirmationEmail`: `true` when both emails
+ * were accepted, `false` when Resend is not configured, throws when a send
+ * fails. Repeats are deduped by the per-recipient idempotency keys.
+ */
+export async function sendBookingRequestEmails(
+  data: BookingConfirmationEmailData & { respondBy: string }
+): Promise<boolean> {
+  const resend = getResend();
+  if (!resend) {
+    log('warn', 'email.resend_unconfigured', { bookingId: data.bookingId });
+    return false;
+  }
+
+  const from = process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL;
+  const deadline = `${formatSlotTime(data.respondBy)} UTC`;
+  const buyerParagraphs = [
+    `Your request to book ${data.listingTitle} was sent to the host.`,
+    `There is a hold on your card for ${formatAmount(data.amountCents)}. You will be charged only if the host accepts.`,
+    `The host has until ${deadline} to respond.`,
+  ];
+  const sellerParagraphs = [
+    `${data.buyerName} asked to book ${data.listingTitle}.`,
+    `Accept or decline it from your seller dashboard by ${deadline}. If you don't respond by then, the request expires.`,
+  ];
+
+  const [buyerResult, sellerResult] = await Promise.all([
+    resend.emails.send(
+      {
+        from,
+        subject: `Booking request sent: ${data.listingTitle}`,
+        to: data.buyerEmail,
+        html: buildRequestHtml(data, {
+          heading: 'Request sent',
+          name: data.buyerName,
+          paragraphs: buyerParagraphs,
+        }),
+        text: `${buyerParagraphs.join(' ')} Booking ref: ${data.bookingId}.`,
+      },
+      { idempotencyKey: `booking-request-buyer-${data.bookingId}` }
+    ),
+    resend.emails.send(
+      {
+        from,
+        subject: `New booking request: ${data.listingTitle}`,
+        to: data.sellerEmail,
+        html: buildRequestHtml(data, {
+          heading: 'New booking request',
+          name: data.sellerName,
+          paragraphs: sellerParagraphs,
+        }),
+        text: `${sellerParagraphs.join(' ')} Booking ref: ${data.bookingId}.`,
+      },
+      { idempotencyKey: `booking-request-seller-${data.bookingId}` }
+    ),
+  ]);
+
+  if (buyerResult.error) {
+    throw new Error(`Failed to send buyer request email: ${redactEmails(buyerResult.error.message)}`);
+  }
+  if (sellerResult.error) {
+    throw new Error(`Failed to send seller request email: ${redactEmails(sellerResult.error.message)}`);
+  }
+
+  log('info', 'email.booking_request_sent', { bookingId: data.bookingId });
+
+  return true;
+}
+
+const REQUEST_CLOSED_MESSAGES = {
+  declined:
+    "The host couldn't accept your request. Your card was not charged and the hold will be released.",
+  expired:
+    "The host didn't respond in time. Your card was not charged and the hold will be released.",
+  payment_failed:
+    "We couldn't complete the payment before the card hold expired. Your card was not charged and the hold will be released.",
+};
+
+/**
+ * Tell the Buyer that their request was declined, went unanswered, or was
+ * accepted but could not be charged. Same contract as
+ * `sendBookingRequestEmails`, for one recipient.
+ */
+export async function sendRequestClosedEmail(
+  data: BookingConfirmationEmailData & { reason: 'declined' | 'expired' | 'payment_failed' }
+): Promise<boolean> {
+  const resend = getResend();
+  if (!resend) {
+    log('warn', 'email.resend_unconfigured', { bookingId: data.bookingId });
+    return false;
+  }
+
+  const message = REQUEST_CLOSED_MESSAGES[data.reason];
+  const { error } = await resend.emails.send(
+    {
+      from: process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL,
+      subject: `Booking request closed: ${data.listingTitle}`,
+      to: data.buyerEmail,
+      html: buildRequestHtml(data, {
+        heading: 'Request closed',
+        name: data.buyerName,
+        paragraphs: [message],
+      }),
+      text: `${message} Listing: ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
+    },
+    { idempotencyKey: `booking-request-closed-${data.bookingId}` }
+  );
+
+  if (error) {
+    throw new Error(`Failed to send request closed email: ${redactEmails(error.message)}`);
+  }
+
+  log('info', 'email.booking_request_closed_sent', {
+    bookingId: data.bookingId,
+    reason: data.reason,
+  });
+
+  return true;
+}
