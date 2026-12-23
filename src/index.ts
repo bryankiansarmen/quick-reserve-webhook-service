@@ -41,6 +41,8 @@ const server = app
     const stripe = getStripe();
     if (supabase && stripe) {
       stopReleaseHolds = startReleaseHolds(() => releaseHolds(supabase, stripe));
+    } else {
+      log('warn', 'holds.sweep_not_started', { supabase: Boolean(supabase), stripe: Boolean(stripe) });
     }
   })
   .on('error', (err: NodeJS.ErrnoException) => {
@@ -55,6 +57,7 @@ const server = app
 // Graceful shutdown
 const shutdown = (): void => {
   log('info', 'server.shutdown', {});
+  // An interrupted sweep is safe: the next run repeats it.
   stopReleaseHolds();
   server.close(() => {
     log('info', 'server.closed', {});

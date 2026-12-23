@@ -23,6 +23,7 @@ function makeSupabase(opts: {
   rows?: Array<{ id: string; stripe_payment_intent_id: string }>;
   selectError?: unknown;
   markErrors?: Record<string, unknown>;
+  touchErrors?: Record<string, unknown>;
 }): Harness {
   const selectCalls: Harness['selectCalls'] = [];
   const updateCalls: Harness['updateCalls'] = [];
@@ -52,7 +53,8 @@ function makeSupabase(opts: {
       const chain: Record<string, unknown> = {};
       const result = () => {
         const id = call.filters.find((f) => f[0] === 'eq' && f[1] === 'id')?.[2] as string;
-        const error = opts.markErrors?.[id] ?? null;
+        const isTouch = (call.values as { hold_released_at: unknown }).hold_released_at === null;
+        const error = (isTouch ? opts.touchErrors : opts.markErrors)?.[id] ?? null;
         return Promise.resolve({ error });
       };
       for (const m of ['eq', 'is']) {
@@ -135,7 +137,10 @@ describe('releaseHolds', () => {
 
     await expect(releaseHolds(h.supabase, stripe)).resolves.toEqual({ released: 1, failed: 1 });
 
-    expect(h.updateCalls.map((c) => c.filters[0])).toEqual([['eq', 'id', 'b2']]);
+    expect(h.updateCalls.map((c) => [c.values, c.filters[0][2]])).toEqual([
+      [{ hold_released_at: null }, 'b1'],
+      [{ hold_released_at: expect.any(String) }, 'b2'],
+    ]);
   });
 
   it('logs one failure and still processes the rest, without marking the failed one', async () => {
@@ -148,12 +153,40 @@ describe('releaseHolds', () => {
     await expect(releaseHolds(h.supabase, stripe)).resolves.toEqual({ released: 2, failed: 1 });
 
     expect(releaseHold).toHaveBeenCalledTimes(3);
-    expect(h.updateCalls.map((c) => c.filters[0][2])).toEqual(['b1', 'b3']);
+    expect(h.updateCalls.map((c) => [c.values, c.filters[0][2]])).toEqual([
+      [{ hold_released_at: expect.any(String) }, 'b1'],
+      [{ hold_released_at: null }, 'b2'],
+      [{ hold_released_at: expect.any(String) }, 'b3'],
+    ]);
     expect(console.error).toHaveBeenCalledTimes(1);
     expect(console.warn).toHaveBeenCalledTimes(1); // the summary
     const logged = JSON.stringify(vi.mocked(console.error).mock.calls);
     expect(logged).toContain('b2');
     expect(logged).not.toContain('stripe down');
+  });
+
+  it('moves a failed booking to the back of the queue with a guarded no-op update', async () => {
+    const h = makeSupabase({ rows: rows('b1') });
+    vi.mocked(releaseHold).mockRejectedValue(new Error('stripe down'));
+
+    await releaseHolds(h.supabase, stripe);
+
+    expect(h.updateCalls).toHaveLength(1);
+    expect(h.updateCalls[0].values).toEqual({ hold_released_at: null });
+    expect(h.updateCalls[0].filters).toEqual([
+      ['eq', 'id', 'b1'],
+      ['is', 'hold_released_at', null],
+      ['eq', 'status', 'cancelled'],
+    ]);
+  });
+
+  it('keeps going when moving a failed booking back fails', async () => {
+    const h = makeSupabase({ rows: rows('b1', 'b2'), touchErrors: { b1: { message: 'db down' } } });
+    vi.mocked(releaseHold).mockRejectedValueOnce(new Error('stripe down')).mockResolvedValueOnce('canceled');
+
+    await expect(releaseHolds(h.supabase, stripe)).resolves.toEqual({ released: 1, failed: 1 });
+
+    expect(releaseHold).toHaveBeenCalledTimes(2);
   });
 
   it('counts a failed mark as failed', async () => {
