@@ -1,5 +1,6 @@
 import { getResend } from './resend';
 import { log } from './log';
+import { escapeHtml, renderBookingEmail } from './emailTemplate';
 
 export interface BookingConfirmationEmailData {
   bookingId: string;
@@ -11,6 +12,10 @@ export interface BookingConfirmationEmailData {
   slotStart: string;
   slotEnd: string;
   amountCents: number;
+}
+
+export interface BookingCancellationEmailData extends BookingConfirmationEmailData {
+  cancelledBy: 'buyer' | 'seller';
 }
 
 const DEFAULT_FROM_EMAIL = 'onboarding@resend.dev';
@@ -39,55 +44,70 @@ function formatSlotTime(iso: string): string {
   }).format(date);
 }
 
-function buildHtml(data: BookingConfirmationEmailData): string {
-  const amount = formatAmount(data.amountCents);
-  const start = formatSlotTime(data.slotStart);
-  const end = formatSlotTime(data.slotEnd);
-  return `
-    <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;">
-      <h1 style="color: #4f46e5;">Booking confirmed</h1>
-      <p>Hi ${escapeHtml(data.buyerName)},</p>
-      <p>Your booking for <strong>${escapeHtml(data.listingTitle)}</strong> is confirmed.</p>
-      <table style="border-collapse: collapse; margin: 16px 0; width: 100%;">
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Listing</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(data.listingTitle)}</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Start</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${start} UTC</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">End</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${end} UTC</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Total</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${amount}</td></tr>
-        <tr><td style="padding: 8px; font-weight: bold;">Booking ref</td><td style="padding: 8px;">${escapeHtml(data.bookingId)}</td></tr>
-      </table>
-      <p style="color: #666; font-size: 14px;">Thank you for booking with Quick Reserve. If you have any questions, contact the space owner.</p>
-    </div>
-  `;
+type BookingRows = [label: string, value: string][];
+
+function slotRows(data: BookingConfirmationEmailData, options: { total: boolean }): BookingRows {
+  return [
+    ['Listing', data.listingTitle],
+    ['Start', `${formatSlotTime(data.slotStart)} UTC`],
+    ['End', `${formatSlotTime(data.slotEnd)} UTC`],
+    ...(options.total ? ([['Total', formatAmount(data.amountCents)]] as BookingRows) : []),
+    ['Booking ref', data.bookingId],
+  ];
 }
 
-function buildSellerHtml(data: BookingConfirmationEmailData): string {
-  const amount = formatAmount(data.amountCents);
-  const start = formatSlotTime(data.slotStart);
-  const end = formatSlotTime(data.slotEnd);
-  return `
-    <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;">
-      <h1 style="color: #4f46e5;">New booking</h1>
-      <p>Hi ${escapeHtml(data.sellerName)},</p>
-      <p>You have a new booking for <strong>${escapeHtml(data.listingTitle)}</strong>.</p>
-      <table style="border-collapse: collapse; margin: 16px 0; width: 100%;">
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Listing</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(data.listingTitle)}</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Start</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${start} UTC</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">End</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${end} UTC</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Total</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${amount}</td></tr>
-        <tr><td style="padding: 8px; font-weight: bold;">Booking ref</td><td style="padding: 8px;">${escapeHtml(data.bookingId)}</td></tr>
-      </table>
-      <p style="color: #666; font-size: 14px;">You can manage this booking from your seller dashboard.</p>
-    </div>
-  `;
+function boldTitle(data: BookingConfirmationEmailData): string {
+  return `<strong>${escapeHtml(data.listingTitle)}</strong>`;
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+/** The request emails put each sentence in its own escaped paragraph. */
+function paragraphsHtml(paragraphs: string[]): string {
+  return paragraphs.map((text) => `<p>${escapeHtml(text)}</p>`).join('');
+}
+
+interface OutgoingEmail {
+  /** Names the email in the error thrown when it fails, e.g. `buyer request`. */
+  label: string;
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  idempotencyKey: string;
+}
+
+/**
+ * Send every message, then throw the first failure in list order. All sends
+ * are attempted first so one failure never stops the other email going out.
+ * Returns `false` when RESEND_API_KEY is not configured (logged, non-fatal).
+ */
+async function sendAll(
+  messages: OutgoingEmail[],
+  sent: { event: string; meta: Record<string, unknown> },
+  bookingId: string
+): Promise<boolean> {
+  const resend = getResend();
+  if (!resend) {
+    log('warn', 'email.resend_unconfigured', { bookingId });
+    return false;
+  }
+
+  const from = process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL;
+  const results = await Promise.all(
+    messages.map(({ to, subject, html, text, idempotencyKey }) =>
+      resend.emails.send({ from, to, subject, html, text }, { idempotencyKey })
+    )
+  );
+
+  results.forEach((result, index) => {
+    if (result.error) {
+      throw new Error(
+        `Failed to send ${messages[index].label} email: ${redactEmails(result.error.message)}`
+      );
+    }
+  });
+
+  log('info', sent.event, { bookingId, ...sent.meta });
+  return true;
 }
 
 /**
@@ -103,63 +123,51 @@ function escapeHtml(value: string): string {
  * worth surfacing as a non-2xx so Stripe retries and the send gets another
  * attempt (deduped by the per-recipient idempotency keys below).
  */
-export interface BookingCancellationEmailData {
-  bookingId: string;
-  buyerEmail: string;
-  buyerName: string;
-  sellerEmail: string;
-  sellerName: string;
-  listingTitle: string;
-  slotStart: string;
-  slotEnd: string;
-  amountCents: number;
-  cancelledBy: 'buyer' | 'seller';
-}
+export async function sendBookingConfirmationEmail(
+  data: BookingConfirmationEmailData
+): Promise<boolean> {
+  const subject = `Booking confirmed: ${data.listingTitle}`;
+  const rows = slotRows(data, { total: true });
 
-function buildCancellationHtml(data: BookingCancellationEmailData): string {
-  const start = formatSlotTime(data.slotStart);
-  const end = formatSlotTime(data.slotEnd);
-  const line =
-    data.cancelledBy === 'buyer'
-      ? `Your booking for <strong>${escapeHtml(data.listingTitle)}</strong> was cancelled.`
-      : `The space owner cancelled your booking for <strong>${escapeHtml(data.listingTitle)}</strong>.`;
-  return `
-    <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;">
-      <h1 style="color: #4f46e5;">Booking cancelled</h1>
-      <p>Hi ${escapeHtml(data.buyerName)},</p>
-      <p>${line}</p>
-      <table style="border-collapse: collapse; margin: 16px 0; width: 100%;">
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Listing</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(data.listingTitle)}</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Start</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${start} UTC</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">End</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${end} UTC</td></tr>
-        <tr><td style="padding: 8px; font-weight: bold;">Booking ref</td><td style="padding: 8px;">${escapeHtml(data.bookingId)}</td></tr>
-      </table>
-      <p style="color: #666; font-size: 14px;">The slot has been released. If you have any questions, contact the space owner.</p>
-    </div>
-  `;
-}
-
-function buildCancellationSellerHtml(data: BookingCancellationEmailData): string {
-  const start = formatSlotTime(data.slotStart);
-  const end = formatSlotTime(data.slotEnd);
-  const line =
-    data.cancelledBy === 'seller'
-      ? `You cancelled the booking for <strong>${escapeHtml(data.listingTitle)}</strong>.`
-      : `The buyer cancelled their booking for <strong>${escapeHtml(data.listingTitle)}</strong>.`;
-  return `
-    <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;">
-      <h1 style="color: #4f46e5;">Booking cancelled</h1>
-      <p>Hi ${escapeHtml(data.sellerName)},</p>
-      <p>${line}</p>
-      <table style="border-collapse: collapse; margin: 16px 0; width: 100%;">
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Listing</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(data.listingTitle)}</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Start</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${start} UTC</td></tr>
-        <tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">End</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${end} UTC</td></tr>
-        <tr><td style="padding: 8px; font-weight: bold;">Booking ref</td><td style="padding: 8px;">${escapeHtml(data.bookingId)}</td></tr>
-      </table>
-      <p style="color: #666; font-size: 14px;">The slot has been released and is available to book again.</p>
-    </div>
-  `;
+  // Per-recipient idempotency keys derived from the booking id: if a webhook
+  // replay re-enters this function after the first attempt already sent one or
+  // both emails (e.g. the seller send threw after the buyer send succeeded),
+  // Resend dedupes the repeat sends instead of delivering a second email.
+  return sendAll(
+    [
+      {
+        label: 'buyer confirmation',
+        to: data.buyerEmail,
+        subject,
+        html: renderBookingEmail({
+          heading: 'Booking confirmed',
+          name: data.buyerName,
+          introHtml: `<p>Your booking for ${boldTitle(data)} is confirmed.</p>`,
+          rows,
+          footer:
+            'Thank you for booking with Quick Reserve. If you have any questions, contact the space owner.',
+        }),
+        text: `Your booking for ${data.listingTitle} is confirmed. Booking ref: ${data.bookingId}.`,
+        idempotencyKey: `booking-confirmation-buyer-${data.bookingId}`,
+      },
+      {
+        label: 'seller confirmation',
+        to: data.sellerEmail,
+        subject,
+        html: renderBookingEmail({
+          heading: 'New booking',
+          name: data.sellerName,
+          introHtml: `<p>You have a new booking for ${boldTitle(data)}.</p>`,
+          rows,
+          footer: 'You can manage this booking from your seller dashboard.',
+        }),
+        text: `You have a new booking for ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
+        idempotencyKey: `booking-confirmation-seller-${data.bookingId}`,
+      },
+    ],
+    { event: 'email.booking_confirmation_sent', meta: {} },
+    data.bookingId
+  );
 }
 
 /**
@@ -176,136 +184,65 @@ function buildCancellationSellerHtml(data: BookingCancellationEmailData): string
 export async function sendCancellationEmails(
   data: BookingCancellationEmailData
 ): Promise<boolean> {
-  const resend = getResend();
-  if (!resend) {
-    log('warn', 'email.resend_unconfigured', { bookingId: data.bookingId });
-    return false;
-  }
-
-  const from = process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL;
   const subject = `Booking cancelled: ${data.listingTitle}`;
-  const common = {
-    from,
-    subject,
-  };
+  const rows = slotRows(data, { total: false });
+  const buyerLine =
+    data.cancelledBy === 'buyer'
+      ? `Your booking for ${boldTitle(data)} was cancelled.`
+      : `The space owner cancelled your booking for ${boldTitle(data)}.`;
+  const sellerLine =
+    data.cancelledBy === 'seller'
+      ? `You cancelled the booking for ${boldTitle(data)}.`
+      : `The buyer cancelled their booking for ${boldTitle(data)}.`;
 
-  const [buyerResult, sellerResult] = await Promise.all([
-    resend.emails.send(
+  return sendAll(
+    [
       {
-        ...common,
+        label: 'buyer cancellation',
         to: data.buyerEmail,
-        html: buildCancellationHtml(data),
+        subject,
+        html: renderBookingEmail({
+          heading: 'Booking cancelled',
+          name: data.buyerName,
+          introHtml: `<p>${buyerLine}</p>`,
+          rows,
+          footer: 'The slot has been released. If you have any questions, contact the space owner.',
+        }),
         text: `Your booking for ${data.listingTitle} was cancelled. Booking ref: ${data.bookingId}.`,
+        idempotencyKey: `booking-cancellation-buyer-${data.bookingId}`,
       },
-      { idempotencyKey: `booking-cancellation-buyer-${data.bookingId}` }
-    ),
-    resend.emails.send(
       {
-        ...common,
+        label: 'seller cancellation',
         to: data.sellerEmail,
-        html: buildCancellationSellerHtml(data),
+        subject,
+        html: renderBookingEmail({
+          heading: 'Booking cancelled',
+          name: data.sellerName,
+          introHtml: `<p>${sellerLine}</p>`,
+          rows,
+          footer: 'The slot has been released and is available to book again.',
+        }),
         text: `A booking for ${data.listingTitle} was cancelled. Booking ref: ${data.bookingId}.`,
+        idempotencyKey: `booking-cancellation-seller-${data.bookingId}`,
       },
-      { idempotencyKey: `booking-cancellation-seller-${data.bookingId}` }
-    ),
-  ]);
-
-  if (buyerResult.error) {
-    throw new Error(`Failed to send buyer cancellation email: ${redactEmails(buyerResult.error.message)}`);
-  }
-  if (sellerResult.error) {
-    throw new Error(`Failed to send seller cancellation email: ${redactEmails(sellerResult.error.message)}`);
-  }
-
-  log('info', 'email.booking_cancellation_sent', {
-    bookingId: data.bookingId,
-    cancelledBy: data.cancelledBy,
-  });
-
-  return true;
+    ],
+    { event: 'email.booking_cancellation_sent', meta: { cancelledBy: data.cancelledBy } },
+    data.bookingId
+  );
 }
 
-export async function sendBookingConfirmationEmail(
-  data: BookingConfirmationEmailData
-): Promise<boolean> {
-  const resend = getResend();
-  if (!resend) {
-    log('warn', 'email.resend_unconfigured', { bookingId: data.bookingId });
-    return false;
-  }
-
-  const from = process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL;
-  const subject = `Booking confirmed: ${data.listingTitle}`;
-  const common = {
-    from,
-    subject,
-  };
-
-  // Per-recipient idempotency keys derived from the booking id: if a webhook
-  // replay re-enters this function after the first attempt already sent one or
-  // both emails (e.g. the seller send threw after the buyer send succeeded),
-  // Resend dedupes the repeat sends instead of delivering a second email.
-  const [buyerResult, sellerResult] = await Promise.all([
-    resend.emails.send(
-      {
-        ...common,
-        to: data.buyerEmail,
-        html: buildHtml(data),
-        text: `Your booking for ${data.listingTitle} is confirmed. Booking ref: ${data.bookingId}.`,
-      },
-      { idempotencyKey: `booking-confirmation-buyer-${data.bookingId}` }
-    ),
-    resend.emails.send(
-      {
-        ...common,
-        to: data.sellerEmail,
-        html: buildSellerHtml(data),
-        text: `You have a new booking for ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
-      },
-      { idempotencyKey: `booking-confirmation-seller-${data.bookingId}` }
-    ),
-  ]);
-
-  if (buyerResult.error) {
-    throw new Error(`Failed to send buyer confirmation email: ${redactEmails(buyerResult.error.message)}`);
-  }
-  if (sellerResult.error) {
-    throw new Error(`Failed to send seller confirmation email: ${redactEmails(sellerResult.error.message)}`);
-  }
-
-  log('info', 'email.booking_confirmation_sent', {
-    bookingId: data.bookingId,
-  });
-
-  return true;
-}
-
-/** Shared layout of the request emails. Escapes everything it is given. */
-function buildRequestHtml(
+/** The request emails: escaped paragraphs, a Total row and no footer. */
+function renderRequestEmail(
   data: BookingConfirmationEmailData,
   content: { heading: string; name: string; paragraphs: string[] }
 ): string {
-  const rows = [
-    ['Listing', data.listingTitle],
-    ['Start', `${formatSlotTime(data.slotStart)} UTC`],
-    ['End', `${formatSlotTime(data.slotEnd)} UTC`],
-    ['Total', formatAmount(data.amountCents)],
-    ['Booking ref', data.bookingId],
-  ]
-    .map(
-      ([label, value]) =>
-        `<tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">${label}</td><td style="padding: 8px; border-bottom: 1px solid #eee;">${escapeHtml(value)}</td></tr>`
-    )
-    .join('');
-  const paragraphs = content.paragraphs.map((text) => `<p>${escapeHtml(text)}</p>`).join('');
-  return `
-    <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;">
-      <h1 style="color: #4f46e5;">${escapeHtml(content.heading)}</h1>
-      <p>Hi ${escapeHtml(content.name)},</p>
-      ${paragraphs}
-      <table style="border-collapse: collapse; margin: 16px 0; width: 100%;">${rows}</table>
-    </div>
-  `;
+  return renderBookingEmail({
+    heading: content.heading,
+    name: content.name,
+    introHtml: paragraphsHtml(content.paragraphs),
+    rows: slotRows(data, { total: true }),
+    dividerAfterLastRow: true,
+  });
 }
 
 /**
@@ -319,13 +256,6 @@ function buildRequestHtml(
 export async function sendBookingRequestEmails(
   data: BookingConfirmationEmailData & { respondBy: string }
 ): Promise<boolean> {
-  const resend = getResend();
-  if (!resend) {
-    log('warn', 'email.resend_unconfigured', { bookingId: data.bookingId });
-    return false;
-  }
-
-  const from = process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL;
   const deadline = `${formatSlotTime(data.respondBy)} UTC`;
   const buyerParagraphs = [
     `Your request to book ${data.listingTitle} was sent to the host.`,
@@ -337,47 +267,36 @@ export async function sendBookingRequestEmails(
     `Accept or decline it from your seller dashboard by ${deadline}. If you don't respond by then, the request expires.`,
   ];
 
-  const [buyerResult, sellerResult] = await Promise.all([
-    resend.emails.send(
+  return sendAll(
+    [
       {
-        from,
-        subject: `Booking request sent: ${data.listingTitle}`,
+        label: 'buyer request',
         to: data.buyerEmail,
-        html: buildRequestHtml(data, {
+        subject: `Booking request sent: ${data.listingTitle}`,
+        html: renderRequestEmail(data, {
           heading: 'Request sent',
           name: data.buyerName,
           paragraphs: buyerParagraphs,
         }),
         text: `${buyerParagraphs.join(' ')} Booking ref: ${data.bookingId}.`,
+        idempotencyKey: `booking-request-buyer-${data.bookingId}`,
       },
-      { idempotencyKey: `booking-request-buyer-${data.bookingId}` }
-    ),
-    resend.emails.send(
       {
-        from,
-        subject: `New booking request: ${data.listingTitle}`,
+        label: 'seller request',
         to: data.sellerEmail,
-        html: buildRequestHtml(data, {
+        subject: `New booking request: ${data.listingTitle}`,
+        html: renderRequestEmail(data, {
           heading: 'New booking request',
           name: data.sellerName,
           paragraphs: sellerParagraphs,
         }),
         text: `${sellerParagraphs.join(' ')} Booking ref: ${data.bookingId}.`,
+        idempotencyKey: `booking-request-seller-${data.bookingId}`,
       },
-      { idempotencyKey: `booking-request-seller-${data.bookingId}` }
-    ),
-  ]);
-
-  if (buyerResult.error) {
-    throw new Error(`Failed to send buyer request email: ${redactEmails(buyerResult.error.message)}`);
-  }
-  if (sellerResult.error) {
-    throw new Error(`Failed to send seller request email: ${redactEmails(sellerResult.error.message)}`);
-  }
-
-  log('info', 'email.booking_request_sent', { bookingId: data.bookingId });
-
-  return true;
+    ],
+    { event: 'email.booking_request_sent', meta: {} },
+    data.bookingId
+  );
 }
 
 const REQUEST_CLOSED_MESSAGES = {
@@ -400,65 +319,43 @@ const REQUEST_CLOSED_MESSAGES = {
 export async function sendRequestClosedEmail(
   data: BookingConfirmationEmailData & { reason: 'declined' | 'expired' | 'payment_failed' }
 ): Promise<boolean> {
-  const resend = getResend();
-  if (!resend) {
-    log('warn', 'email.resend_unconfigured', { bookingId: data.bookingId });
-    return false;
-  }
-
-  const from = process.env.FROM_EMAIL || DEFAULT_FROM_EMAIL;
   const message = REQUEST_CLOSED_MESSAGES[data.reason];
-  const sendToBuyer = resend.emails.send(
+  const messages: OutgoingEmail[] = [
     {
-      from,
-      subject: `Booking request closed: ${data.listingTitle}`,
+      label: 'buyer request closed',
       to: data.buyerEmail,
-      html: buildRequestHtml(data, {
+      subject: `Booking request closed: ${data.listingTitle}`,
+      html: renderRequestEmail(data, {
         heading: 'Request closed',
         name: data.buyerName,
         paragraphs: [message],
       }),
       text: `${message} Listing: ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
+      idempotencyKey: `booking-request-closed-${data.bookingId}`,
     },
-    { idempotencyKey: `booking-request-closed-${data.bookingId}` }
+  ];
+
+  if (data.reason === 'payment_failed') {
+    // The buyer was not charged: this email is sent only after the payment
+    // intent was cancelled.
+    const sellerMessage = `You accepted ${data.buyerName}'s request, but the payment couldn't be completed, so the booking is not confirmed. The buyer was not charged.`;
+    messages.push({
+      label: 'seller unpaid request',
+      to: data.sellerEmail,
+      subject: `Booking not confirmed: ${data.listingTitle}`,
+      html: renderRequestEmail(data, {
+        heading: 'Booking not confirmed',
+        name: data.sellerName,
+        paragraphs: [sellerMessage],
+      }),
+      text: `${sellerMessage} Listing: ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
+      idempotencyKey: `booking-request-unpaid-seller-${data.bookingId}`,
+    });
+  }
+
+  return sendAll(
+    messages,
+    { event: 'email.booking_request_closed_sent', meta: { reason: data.reason } },
+    data.bookingId
   );
-
-  // The buyer was not charged: this email is sent only after the payment
-  // intent was cancelled.
-  const sellerMessage = `You accepted ${data.buyerName}'s request, but the payment couldn't be completed, so the booking is not confirmed. The buyer was not charged.`;
-  const sendToSeller =
-    data.reason === 'payment_failed'
-      ? resend.emails.send(
-          {
-            from,
-            subject: `Booking not confirmed: ${data.listingTitle}`,
-            to: data.sellerEmail,
-            html: buildRequestHtml(data, {
-              heading: 'Booking not confirmed',
-              name: data.sellerName,
-              paragraphs: [sellerMessage],
-            }),
-            text: `${sellerMessage} Listing: ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
-          },
-          { idempotencyKey: `booking-request-unpaid-seller-${data.bookingId}` }
-        )
-      : Promise.resolve(null);
-
-  const [buyerResult, sellerResult] = await Promise.all([sendToBuyer, sendToSeller]);
-
-  if (buyerResult.error) {
-    throw new Error(`Failed to send buyer request closed email: ${redactEmails(buyerResult.error.message)}`);
-  }
-  if (sellerResult?.error) {
-    throw new Error(
-      `Failed to send seller unpaid request email: ${redactEmails(sellerResult.error.message)}`
-    );
-  }
-
-  log('info', 'email.booking_request_closed_sent', {
-    bookingId: data.bookingId,
-    reason: data.reason,
-  });
-
-  return true;
 }
