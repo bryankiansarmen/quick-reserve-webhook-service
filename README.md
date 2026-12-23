@@ -15,6 +15,7 @@ emails via Resend using the Supabase service-role key.
 - **Internal notifications** — an authenticated endpoint the Next.js app calls to
   send booking-cancellation emails. Email delivery is best-effort by design: the
   booking is already cancelled, so a notification failure can never roll it back.
+- **Hold release sweep** — every 5 minutes (and at start-up) releases the card hold of any cancelled request-to-book booking, and refunds the payment if it was already captured.
 - **Health check** — `GET /health` for load-balancer/uptime monitoring.
 
 ## Tech Stack
