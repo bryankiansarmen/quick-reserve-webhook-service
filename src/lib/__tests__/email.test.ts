@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { resendMock } = vi.hoisted(() => ({
   resendMock: { getResend: vi.fn() },
@@ -210,5 +210,57 @@ describe('sendCancellationEmails', () => {
     const [buyerCall, sellerCall] = send.mock.calls;
     expect(buyerCall[0].html).toContain('The space owner cancelled your booking');
     expect(sellerCall[0].html).toContain('You cancelled the booking');
+  });
+});
+
+describe('email logging', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps recipient emails out of the sent log entries', async () => {
+    resendMock.getResend.mockReturnValue(resendInstance);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await sendBookingConfirmationEmail(data);
+    await sendCancellationEmails(cancellationData);
+
+    const logged = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(logged).toContain('email.booking_confirmation_sent');
+    expect(logged).toContain('email.booking_cancellation_sent');
+    expect(logged).not.toContain('buyer@example.com');
+    expect(logged).not.toContain('seller@example.com');
+  });
+
+  it('redacts addresses from thrown Resend error messages, which reach logs', async () => {
+    resendMock.getResend.mockReturnValue(resendInstance);
+    send
+      .mockResolvedValueOnce({
+        data: null,
+        error: { message: 'Invalid to address buyer@example.com', statusCode: 422, name: 'validation_error' },
+      })
+      .mockResolvedValueOnce({
+        data: null,
+        error: { message: 'Bounced: <seller@example.com>', statusCode: 422, name: 'validation_error' },
+      });
+
+    const error = await sendCancellationEmails(cancellationData).catch((e: Error) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('buyer cancellation email');
+    expect((error as Error).message).not.toContain('@example.com');
+  });
+
+  it('redacts addresses from thrown confirmation errors too', async () => {
+    resendMock.getResend.mockReturnValue(resendInstance);
+    send
+      .mockResolvedValueOnce({ data: { id: 'x' }, error: null })
+      .mockResolvedValueOnce({
+        data: null,
+        error: { message: 'rejected seller@example.com', statusCode: 422, name: 'validation_error' },
+      });
+
+    const error = await sendBookingConfirmationEmail(data).catch((e: Error) => e);
+
+    expect((error as Error).message).toContain('seller confirmation email');
+    expect((error as Error).message).not.toContain('@example.com');
   });
 });

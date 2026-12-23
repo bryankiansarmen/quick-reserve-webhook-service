@@ -9,6 +9,27 @@ export interface BookingCancelledPayload {
   cancelledBy: 'buyer' | 'seller';
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Validate an untrusted request body. Returns `null` unless `bookingId` is
+ * UUID text (any version or variant, either case) and `cancelledBy` is
+ * `'buyer'` or `'seller'`.
+ */
+export function parseBookingCancelledPayload(body: unknown): BookingCancelledPayload | null {
+  if (typeof body !== 'object' || body === null) {
+    return null;
+  }
+  const { bookingId, cancelledBy } = body as Record<string, unknown>;
+  if (typeof bookingId !== 'string' || !UUID_PATTERN.test(bookingId)) {
+    return null;
+  }
+  if (cancelledBy !== 'buyer' && cancelledBy !== 'seller') {
+    return null;
+  }
+  return { bookingId, cancelledBy };
+}
+
 /**
  * Assemble the cancellation-email context for a cancelled booking and send it
  * to both the Buyer and the Seller.

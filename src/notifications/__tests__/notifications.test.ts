@@ -14,7 +14,7 @@ vi.mock('../../lib/supabase', () => supabaseMock);
 vi.mock('../../lib/email', () => emailMock);
 
 const TOKEN = 'internal_test_token';
-const BOOKING_ID = 'booking-123';
+const BOOKING_ID = '0b9c7d3e-5a41-4f6b-9c1d-2e8f7a6b5c4d';
 const BUYER_ID = 'buyer-1';
 const SELLER_ID = 'seller-2';
 
@@ -132,6 +132,52 @@ describe('POST /notifications/booking-cancelled', () => {
     expect(res.status).toBe(401);
     expect(res.body.error.code).toBe('UNAUTHORIZED');
     expect(supabaseMock.getSupabase).not.toHaveBeenCalled();
+  });
+
+  it('returns 401 when the wrong token has a different length', async () => {
+    const res = await postCancellation({ bookingId: BOOKING_ID, cancelledBy: 'buyer' }, 'x');
+
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('UNAUTHORIZED');
+  });
+
+  it('returns 401 when the token header is missing', async () => {
+    const res = await postCancellation({ bookingId: BOOKING_ID, cancelledBy: 'buyer' });
+
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('UNAUTHORIZED');
+  });
+
+  it('returns 401, not 400, for an invalid body without a valid token', async () => {
+    const res = await postCancellation({ bookingId: 'nope', cancelledBy: 'admin' }, 'wrong_token');
+
+    expect(res.status).toBe(401);
+  });
+
+  it.each([
+    ['a non-UUID bookingId', { bookingId: 'booking-123', cancelledBy: 'buyer' }],
+    ['a missing bookingId', { cancelledBy: 'buyer' }],
+    ['cancelledBy admin', { bookingId: BOOKING_ID, cancelledBy: 'admin' }],
+    ['a non-object body', 'hello'],
+    ['a null body', null],
+  ])('returns 400 VALIDATION_ERROR for %s without a database call', async (_name, body) => {
+    const res = await postCancellation(body, TOKEN);
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(supabaseMock.getSupabase).not.toHaveBeenCalled();
+  });
+
+  it('accepts an uppercase UUID', async () => {
+    const fake = createFakeSupabase({ bookingResult: cancelledBooking() });
+    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
+
+    const res = await postCancellation(
+      { bookingId: BOOKING_ID.toUpperCase(), cancelledBy: 'buyer' },
+      TOKEN
+    );
+
+    expect(res.status).toBe(200);
   });
 
   it('returns 500 when the database is not configured', async () => {
@@ -257,5 +303,20 @@ describe('handleBookingCancelled', () => {
     );
 
     expect(emailMock.sendCancellationEmails).not.toHaveBeenCalled();
+  });
+});
+
+describe('notification logging', () => {
+  it('does not log recipient emails when processing fails', async () => {
+    const fake = createFakeSupabase({ bookingResult: cancelledBooking() });
+    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
+    emailMock.sendCancellationEmails.mockRejectedValueOnce(new Error('boom'));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await postCancellation({ bookingId: BOOKING_ID, cancelledBy: 'buyer' }, TOKEN);
+
+    const logged = errorSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    errorSpy.mockRestore();
+    expect(logged).not.toContain('@example.com');
   });
 });

@@ -23,7 +23,6 @@ export function createApp(): express.Express {
       },
     })
   );
-  app.use(express.urlencoded({ extended: true }));
 
   // Request logging
   app.use((req, _res, next) => {
