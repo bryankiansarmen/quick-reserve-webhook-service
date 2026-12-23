@@ -165,12 +165,32 @@ function postEvent(payload: string, signature?: string) {
   return req.send(payload);
 }
 
+function refundWithStatus(status: string | null): Stripe.Response<Stripe.Refund> {
+  return {
+    id: 're_test_1',
+    object: 'refund',
+    amount: 8500,
+    balance_transaction: null,
+    charge: 'ch_test_1',
+    created: 1785578400,
+    currency: 'usd',
+    metadata: {},
+    payment_intent: PI_ID,
+    reason: null,
+    receipt_number: null,
+    source_transfer_reversal: null,
+    status,
+    transfer_reversal: null,
+    lastResponse: { headers: {}, requestId: 'req_test_1', statusCode: 200 },
+  };
+}
+
 // Stands in for the real refund call, so no test can reach the Stripe API.
 const refundCreate = vi.spyOn(stripe.refunds, 'create');
 
 beforeEach(() => {
   refundCreate.mockReset();
-  refundCreate.mockResolvedValue({ id: 're_test_1' } as Stripe.Response<Stripe.Refund>);
+  refundCreate.mockResolvedValue(refundWithStatus('succeeded'));
   process.env.STRIPE_WEBHOOK_SECRET = WEBHOOK_SECRET;
   stripeMock.getStripe.mockReset();
   stripeMock.getStripe.mockReturnValue(stripe);
@@ -268,23 +288,70 @@ describe('POST /webhooks/stripe', () => {
       }
     );
 
-    it('refunds the payment and sends no email when the booking was cancelled before payment', async () => {
-      useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
-      const logged = vi.spyOn(console, 'log');
+    it.each(['succeeded', 'pending', 'requires_action'])(
+      'refunds a booking cancelled before payment, without an email, when the refund is %s',
+      async (status) => {
+        useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
+        refundCreate.mockResolvedValueOnce(refundWithStatus(status));
+        const logged = vi.spyOn(console, 'log');
 
-      const res = await postSucceeded();
-      const lines = logged.mock.calls.map(([line]) => String(line));
-      logged.mockRestore();
+        const res = await postSucceeded();
+        const entries = logged.mock.calls.map(([line]) => JSON.parse(String(line)));
+        logged.mockRestore();
 
-      expect(res.status).toBe(200);
-      expect(refundCreate).toHaveBeenCalledTimes(1);
-      expect(refundCreate).toHaveBeenCalledWith(
-        { payment_intent: PI_ID },
-        { idempotencyKey: 'refund-cancelled-' + BOOKING_ID }
-      );
-      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
-      expect(lines.some((line) => line.includes('webhook.late_payment_refunded'))).toBe(true);
-    });
+        expect(res.status).toBe(200);
+        expect(refundCreate).toHaveBeenCalledTimes(1);
+        expect(refundCreate).toHaveBeenCalledWith(
+          { payment_intent: PI_ID },
+          { idempotencyKey: 'refund-cancelled-' + BOOKING_ID }
+        );
+        expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            event: 'webhook.late_payment_refunded',
+            meta: {
+              paymentIntentId: PI_ID,
+              bookingId: BOOKING_ID,
+              refundId: 're_test_1',
+              status,
+            },
+          })
+        );
+      }
+    );
+
+    it.each(['failed', 'canceled', null])(
+      'returns 500 and logs an error when the refund comes back %s',
+      async (status) => {
+        useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
+        refundCreate.mockResolvedValueOnce(refundWithStatus(status));
+        const logged = vi.spyOn(console, 'log');
+        const loggedErrors = vi.spyOn(console, 'error');
+
+        const res = await postSucceeded();
+        const lines = logged.mock.calls.map(([line]) => String(line));
+        const errors = loggedErrors.mock.calls.map(([line]) => JSON.parse(String(line)));
+        logged.mockRestore();
+        loggedErrors.mockRestore();
+
+        expect(res.status).toBe(500);
+        expect(refundCreate).toHaveBeenCalledTimes(1);
+        expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+        expect(errors).toContainEqual(
+          expect.objectContaining({
+            level: 'error',
+            event: 'webhook.late_payment_refund_unsuccessful',
+            meta: {
+              paymentIntentId: PI_ID,
+              bookingId: BOOKING_ID,
+              refundId: 're_test_1',
+              status,
+            },
+          })
+        );
+        expect(lines.some((line) => line.includes('webhook.late_payment_refunded'))).toBe(false);
+      }
+    );
 
     it('returns 500 when the refund fails, and the redelivery retries it with the same key', async () => {
       useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
