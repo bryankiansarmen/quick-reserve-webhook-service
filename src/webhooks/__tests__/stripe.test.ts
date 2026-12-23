@@ -27,52 +27,47 @@ const SLOT_ID = 'slot-456';
 const BUYER_ID = 'buyer-1';
 const SELLER_ID = 'seller-2';
 
-interface BookingSelectResult {
-  data: { id: string; status: string; slot_id: string; buyer_id: string; listing_id: string; amount_cents: number } | null;
+interface QueryResult<T> {
+  data: T | null;
   error: { message: string } | null;
 }
 
 interface FakeSupabase {
-  supabase: unknown;
-  bookingUpdate: ReturnType<typeof vi.fn>;
-  slotUpdate: ReturnType<typeof vi.fn>;
-  fromCalls: string[];
-  getUserById: ReturnType<typeof vi.fn>;
+  supabase: SupabaseClient;
+  rpc: ReturnType<typeof vi.fn>;
+  bookingLookup: ReturnType<typeof vi.fn>;
 }
 
-function createFakeSupabase(options: {
-  bookingSelectResult: BookingSelectResult;
-  slotSelectResult?: { data: { is_booked: boolean } | null; error: { message: string } | null };
-  bookingUpdateError?: { message: string };
-  slotUpdateError?: { message: string };
-  listingResult?: { data: { title: string; seller_id: string } | null; error: { message: string } | null };
-  slotFetchResult?: { data: { start_time: string; end_time: string } | null; error: { message: string } | null };
-  buyerProfileResult?: { data: { full_name: string } | null; error: { message: string } | null };
-  sellerProfileResult?: { data: { full_name: string } | null; error: { message: string } | null };
-  buyerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string } | null };
-  sellerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string } | null };
-}): FakeSupabase {
-  const bookingUpdate = vi.fn();
-  const slotUpdate = vi.fn();
-  const fromCalls: string[] = [];
+const BOOKING_ROW = {
+  id: BOOKING_ID,
+  status: 'confirmed',
+  amount_cents: 8500,
+  buyer_id: BUYER_ID,
+  slot: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
+  buyer: { full_name: 'Buyer User' },
+  listing: {
+    title: 'Sunlit Photography Studio',
+    seller_id: SELLER_ID,
+    seller: { full_name: 'Seller User' },
+  },
+};
 
-  const slotSelectResult = options.slotSelectResult ?? { data: { is_booked: true }, error: null };
-  const listingResult = options.listingResult ?? {
-    data: { title: 'Sunlit Photography Studio', seller_id: SELLER_ID },
-    error: null,
-  };
-  const slotFetchResult = options.slotFetchResult ?? {
-    data: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
-    error: null,
-  };
-  const buyerProfileResult = options.buyerProfileResult ?? {
-    data: { full_name: 'Buyer User' },
-    error: null,
-  };
-  const sellerProfileResult = options.sellerProfileResult ?? {
-    data: { full_name: 'Seller User' },
-    error: null,
-  };
+/**
+ * Tables expose `select` only: `confirm_booking` owns every write, so a direct
+ * update by the handler fails the request. The only table read is `bookings`,
+ * with its slot, profiles and listing embedded.
+ */
+function createFakeSupabase(options: {
+  rpcResult: { data: unknown; error: { message: string } | null };
+  bookingResult?: QueryResult<typeof BOOKING_ROW>;
+  buyerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string; status?: number } | null };
+  sellerUserResult?: { data: { user: { email: string } | null } | null; error: { message: string; status?: number } | null };
+}): FakeSupabase {
+  const rpc = vi.fn().mockResolvedValue(options.rpcResult);
+  const bookingLookup = vi.fn(() => ({
+    maybeSingle: vi.fn().mockResolvedValue(options.bookingResult ?? { data: BOOKING_ROW, error: null }),
+  }));
+
   const buyerUserResult = options.buyerUserResult ?? {
     data: { user: { email: 'buyer@example.com' } },
     error: null,
@@ -83,58 +78,8 @@ function createFakeSupabase(options: {
   };
 
   const from = vi.fn((table: string) => {
-    fromCalls.push(table);
     if (table === 'bookings') {
-      return {
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            single: vi.fn().mockResolvedValue(options.bookingSelectResult),
-          })),
-        })),
-        update: vi.fn((values: unknown) => {
-          bookingUpdate(values);
-          return {
-            eq: vi.fn().mockResolvedValue({ error: options.bookingUpdateError ?? null }),
-          };
-        }),
-      };
-    }
-    if (table === 'availability_slots') {
-      return {
-        select: vi.fn((columns: string) => ({
-          eq: vi.fn(() => ({
-            single: vi.fn().mockResolvedValue(
-              columns.includes('is_booked') ? slotSelectResult : slotFetchResult
-            ),
-          })),
-        })),
-        update: vi.fn((values: unknown) => {
-          slotUpdate(values);
-          return {
-            eq: vi.fn().mockResolvedValue({ error: options.slotUpdateError ?? null }),
-          };
-        }),
-      };
-    }
-    if (table === 'listings') {
-      return {
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            single: vi.fn().mockResolvedValue(listingResult),
-          })),
-        })),
-      };
-    }
-    if (table === 'profiles') {
-      return {
-        select: vi.fn(() => ({
-          eq: vi.fn((_column: string, id: string) => ({
-            single: vi.fn().mockResolvedValue(
-              String(id) === BUYER_ID ? buyerProfileResult : sellerProfileResult
-            ),
-          })),
-        })),
-      };
+      return { select: vi.fn(() => ({ eq: bookingLookup })) };
     }
     throw new Error(`Unexpected table queried by handler: ${table}`);
   });
@@ -150,11 +95,9 @@ function createFakeSupabase(options: {
   });
 
   return {
-    supabase: { from, auth: { admin: { getUserById } } },
-    bookingUpdate,
-    slotUpdate,
-    fromCalls,
-    getUserById,
+    supabase: { from, rpc, auth: { admin: { getUserById } } } as unknown as SupabaseClient,
+    rpc,
+    bookingLookup,
   };
 }
 
@@ -180,7 +123,32 @@ function postEvent(payload: string, signature?: string) {
   return req.send(payload);
 }
 
+function refundWithStatus(status: string | null): Stripe.Response<Stripe.Refund> {
+  return {
+    id: 're_test_1',
+    object: 'refund',
+    amount: 8500,
+    balance_transaction: null,
+    charge: 'ch_test_1',
+    created: 1785578400,
+    currency: 'usd',
+    metadata: {},
+    payment_intent: PI_ID,
+    reason: null,
+    receipt_number: null,
+    source_transfer_reversal: null,
+    status,
+    transfer_reversal: null,
+    lastResponse: { headers: {}, requestId: 'req_test_1', statusCode: 200 },
+  };
+}
+
+// Stands in for the real refund call, so no test can reach the Stripe API.
+const refundCreate = vi.spyOn(stripe.refunds, 'create');
+
 beforeEach(() => {
+  refundCreate.mockReset();
+  refundCreate.mockResolvedValue(refundWithStatus('succeeded'));
   process.env.STRIPE_WEBHOOK_SECRET = WEBHOOK_SECRET;
   stripeMock.getStripe.mockReset();
   stripeMock.getStripe.mockReturnValue(stripe);
@@ -189,32 +157,19 @@ beforeEach(() => {
   emailMock.sendBookingConfirmationEmail.mockResolvedValue(undefined);
 });
 
-function pendingBooking() {
-  return {
-    data: {
-      id: BOOKING_ID,
-      status: 'pending',
-      slot_id: SLOT_ID,
-      buyer_id: BUYER_ID,
-      listing_id: 'listing-7',
-      amount_cents: 8500,
-    },
-    error: null,
-  };
+function useSupabase(options: Parameters<typeof createFakeSupabase>[0]): FakeSupabase {
+  const fake = createFakeSupabase(options);
+  supabaseMock.getSupabase.mockReturnValue(fake.supabase);
+  return fake;
 }
 
-function confirmedBooking() {
-  return {
-    data: {
-      id: BOOKING_ID,
-      status: 'confirmed',
-      slot_id: SLOT_ID,
-      buyer_id: BUYER_ID,
-      listing_id: 'listing-7',
-      amount_cents: 8500,
-    },
-    error: null,
-  };
+function rpcOutcome(outcome: string, bookingId: string | null = BOOKING_ID) {
+  return { data: { outcome, booking_id: bookingId }, error: null };
+}
+
+function postSucceeded() {
+  const { payload, signature } = signedEvent('payment_intent.succeeded', { status: 'succeeded' });
+  return postEvent(payload, signature);
 }
 
 describe('POST /webhooks/stripe', () => {
@@ -260,169 +215,240 @@ describe('POST /webhooks/stripe', () => {
     expect(res.body.error.code).toBe('INTERNAL_ERROR');
   });
 
-  it('confirms the booking, marks its slot booked, and emails both parties on payment_intent.succeeded', async () => {
-    const fake = createFakeSupabase({ bookingSelectResult: pendingBooking() });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
+  describe('payment_intent.succeeded', () => {
+    it.each(['confirmed', 'already_confirmed'])(
+      'emails both parties and refunds nothing when the outcome is %s',
+      async (outcome) => {
+        const fake = useSupabase({ rpcResult: rpcOutcome(outcome) });
 
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
+        const res = await postSucceeded();
+
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual({ received: true, type: 'payment_intent.succeeded' });
+        expect(fake.rpc).toHaveBeenCalledTimes(1);
+        expect(fake.rpc).toHaveBeenCalledWith('confirm_booking', { p_payment_intent_id: PI_ID });
+        expect(fake.bookingLookup).toHaveBeenCalledWith('id', BOOKING_ID);
+        // A redelivery sends again because the first send may have failed.
+        // Resend dedupes by booking id, as asserted in the lib/email tests.
+        expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
+        expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledWith({
+          bookingId: BOOKING_ID,
+          buyerEmail: 'buyer@example.com',
+          buyerName: 'Buyer User',
+          sellerEmail: 'seller@example.com',
+          sellerName: 'Seller User',
+          listingTitle: 'Sunlit Photography Studio',
+          slotStart: '2026-08-01T10:00:00.000Z',
+          slotEnd: '2026-08-01T12:00:00.000Z',
+          amountCents: 8500,
+        });
+        expect(refundCreate).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each(['succeeded', 'pending', 'requires_action'])(
+      'refunds a booking cancelled before payment, without an email, when the refund is %s',
+      async (status) => {
+        useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
+        refundCreate.mockResolvedValueOnce(refundWithStatus(status));
+        const logged = vi.spyOn(console, 'log');
+
+        const res = await postSucceeded();
+        const entries = logged.mock.calls.map(([line]) => JSON.parse(String(line)));
+        logged.mockRestore();
+
+        expect(res.status).toBe(200);
+        expect(refundCreate).toHaveBeenCalledTimes(1);
+        expect(refundCreate).toHaveBeenCalledWith(
+          { payment_intent: PI_ID },
+          { idempotencyKey: 'refund-cancelled-' + BOOKING_ID }
+        );
+        expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            event: 'webhook.late_payment_refunded',
+            meta: {
+              paymentIntentId: PI_ID,
+              bookingId: BOOKING_ID,
+              refundId: 're_test_1',
+              status,
+            },
+          })
+        );
+      }
+    );
+
+    it.each(['failed', 'canceled', null])(
+      'returns 500 and logs an error when the refund comes back %s',
+      async (status) => {
+        useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
+        refundCreate.mockResolvedValueOnce(refundWithStatus(status));
+        const logged = vi.spyOn(console, 'log');
+        const loggedErrors = vi.spyOn(console, 'error');
+
+        const res = await postSucceeded();
+        const lines = logged.mock.calls.map(([line]) => String(line));
+        const errors = loggedErrors.mock.calls.map(([line]) => JSON.parse(String(line)));
+        logged.mockRestore();
+        loggedErrors.mockRestore();
+
+        expect(res.status).toBe(500);
+        expect(refundCreate).toHaveBeenCalledTimes(1);
+        expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+        expect(errors).toContainEqual(
+          expect.objectContaining({
+            level: 'error',
+            event: 'webhook.late_payment_refund_unsuccessful',
+            meta: {
+              paymentIntentId: PI_ID,
+              bookingId: BOOKING_ID,
+              refundId: 're_test_1',
+              status,
+            },
+          })
+        );
+        expect(lines.some((line) => line.includes('webhook.late_payment_refunded'))).toBe(false);
+      }
+    );
+
+    it('returns 500 when the refund fails, and the redelivery retries it with the same key', async () => {
+      useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
+      refundCreate.mockRejectedValueOnce(
+        new Stripe.errors.StripeAPIError({ type: 'api_error', message: 'Stripe is down' })
+      );
+
+      const first = await postSucceeded();
+      const retry = await postSucceeded();
+
+      expect(first.status).toBe(500);
+      expect(first.body.error.code).toBe('INTERNAL_ERROR');
+      expect(retry.status).toBe(200);
+      expect(refundCreate).toHaveBeenCalledTimes(2);
+      expect(refundCreate.mock.calls[1]).toEqual(refundCreate.mock.calls[0]);
+      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
     });
 
-    const res = await postEvent(payload, signature);
+    it('acks a redelivery whose payment was already refunded', async () => {
+      useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
+      refundCreate.mockRejectedValueOnce(
+        new Stripe.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code: 'charge_already_refunded',
+          message: 'Charge ch_test_1 has already been refunded.',
+        })
+      );
+      const logged = vi.spyOn(console, 'log');
 
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ received: true, type: 'payment_intent.succeeded' });
-    expect(fake.bookingUpdate).toHaveBeenCalledWith({ status: 'confirmed' });
-    expect(fake.slotUpdate).toHaveBeenCalledWith({ is_booked: true });
-    expect(fake.fromCalls).toEqual([
-      'bookings',
-      'bookings',
-      'availability_slots',
-      'listings',
-      'availability_slots',
-      'profiles',
-      'profiles',
-    ]);
-    expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
-    expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledWith({
-      bookingId: BOOKING_ID,
-      buyerEmail: 'buyer@example.com',
-      buyerName: 'Buyer User',
-      sellerEmail: 'seller@example.com',
-      sellerName: 'Seller User',
-      listingTitle: 'Sunlit Photography Studio',
-      slotStart: '2026-08-01T10:00:00.000Z',
-      slotEnd: '2026-08-01T12:00:00.000Z',
-      amountCents: 8500,
-    });
-  });
+      const res = await postSucceeded();
+      const lines = logged.mock.calls.map(([line]) => String(line));
+      logged.mockRestore();
 
-  it('is idempotent on a replayed payment_intent.succeeded (no duplicate side effects)', async () => {
-    const fake = createFakeSupabase({
-      bookingSelectResult: confirmedBooking(),
-      slotSelectResult: { data: { is_booked: true }, error: null },
-    });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
-
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
+      expect(res.status).toBe(200);
+      expect(refundCreate).toHaveBeenCalledTimes(1);
+      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+      expect(lines.some((line) => line.includes('webhook.late_payment_already_refunded'))).toBe(
+        true
+      );
     });
 
-    const res = await postEvent(payload, signature);
+    it('returns 500 when Stripe rejects the refund with any other error code', async () => {
+      useSupabase({ rpcResult: rpcOutcome('cancelled_before_payment') });
+      refundCreate.mockRejectedValueOnce(
+        new Stripe.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code: 'charge_disputed',
+          message: 'Charge ch_test_1 has been charged back.',
+        })
+      );
 
-    expect(res.status).toBe(200);
-    expect(fake.bookingUpdate).not.toHaveBeenCalled();
-    expect(fake.slotUpdate).not.toHaveBeenCalled();
-    // A replay re-attempts the email (it is the retry vehicle for a send that
-    // threw on the first attempt); duplicate delivery is prevented by Resend's
-    // per-booking idempotency keys, asserted in lib/email tests.
-    expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
-  });
+      const res = await postSucceeded();
 
-  it('self-heals a slot left unbooked by a partially-failed earlier attempt on replay', async () => {
-    const fake = createFakeSupabase({
-      bookingSelectResult: confirmedBooking(),
-      slotSelectResult: { data: { is_booked: false }, error: null },
-    });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
-
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
+      expect(res.status).toBe(500);
+      expect(refundCreate).toHaveBeenCalledTimes(1);
+      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
     });
 
-    const res = await postEvent(payload, signature);
+    it('neither refunds nor emails when the booking was cancelled after payment', async () => {
+      useSupabase({ rpcResult: rpcOutcome('cancelled_after_payment') });
 
-    expect(res.status).toBe(200);
-    expect(fake.bookingUpdate).not.toHaveBeenCalled();
-    expect(fake.slotUpdate).toHaveBeenCalledWith({ is_booked: true });
-    expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
-  });
+      const res = await postSucceeded();
 
-  it('returns 500 (triggering a Stripe retry) when the booking is not found', async () => {
-    const fake = createFakeSupabase({
-      bookingSelectResult: { data: null, error: { message: 'No rows found' } },
-    });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
-
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
+      expect(res.status).toBe(200);
+      expect(refundCreate).not.toHaveBeenCalled();
+      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
     });
 
-    const res = await postEvent(payload, signature);
+    it.each([
+      ['no booking has the payment intent', rpcOutcome('not_found', null)],
+      ['the database call fails', { data: null, error: { message: 'connection reset' } }],
+      ['the outcome is not recognised', rpcOutcome('something_new')],
+      ['the result is null', { data: null, error: null }],
+      ['the result has no outcome', { data: { booking_id: BOOKING_ID }, error: null }],
+      ['a confirmed result has no booking id', rpcOutcome('confirmed', null)],
+      ['a refundable result has no booking id', rpcOutcome('cancelled_before_payment', null)],
+    ])('returns 500 with no side effects when %s', async (_case, rpcResult) => {
+      useSupabase({ rpcResult });
 
-    expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('INTERNAL_ERROR');
-    expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
-  });
+      const res = await postSucceeded();
 
-  it('returns 500 (triggering a Stripe retry) when the booking update fails', async () => {
-    const fake = createFakeSupabase({
-      bookingSelectResult: pendingBooking(),
-      bookingUpdateError: { message: 'connection reset' },
-    });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
-
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
-    });
-
-    const res = await postEvent(payload, signature);
-
-    expect(res.status).toBe(500);
-    expect(fake.slotUpdate).not.toHaveBeenCalled();
-    expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
-  });
-
-  it('returns 500 (triggering a Stripe retry) when the slot update fails', async () => {
-    const fake = createFakeSupabase({
-      bookingSelectResult: pendingBooking(),
-      slotUpdateError: { message: 'connection reset' },
-    });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
-
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
+      expect(res.status).toBe(500);
+      expect(res.body.error.code).toBe('INTERNAL_ERROR');
+      expect(refundCreate).not.toHaveBeenCalled();
+      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
     });
 
-    const res = await postEvent(payload, signature);
+    it('returns 500 when the confirmed booking cannot be loaded for its email', async () => {
+      const fake = useSupabase({
+        rpcResult: rpcOutcome('confirmed'),
+        bookingResult: { data: null, error: { message: 'connection reset' } },
+      });
 
-    expect(res.status).toBe(500);
-    expect(fake.bookingUpdate).toHaveBeenCalledWith({ status: 'confirmed' });
-    expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
-  });
+      const res = await postSucceeded();
 
-  it('returns 500 (triggering a Stripe retry) when the confirmation email fails to send', async () => {
-    const fake = createFakeSupabase({ bookingSelectResult: pendingBooking() });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
-    emailMock.sendBookingConfirmationEmail.mockRejectedValueOnce(new Error('Resend is down'));
-
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
+      expect(res.status).toBe(500);
+      expect(fake.bookingLookup).toHaveBeenCalledTimes(1);
+      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
     });
 
-    const res = await postEvent(payload, signature);
+    it('returns 500 when the auth service fails, and the redelivery sends the email', async () => {
+      const fake = useSupabase({
+        rpcResult: rpcOutcome('confirmed'),
+        sellerUserResult: { data: { user: null }, error: { message: 'upstream unavailable', status: 500 } },
+      });
+      const failed = await postSucceeded();
 
-    expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('INTERNAL_ERROR');
-    expect(fake.bookingUpdate).toHaveBeenCalledWith({ status: 'confirmed' });
-    expect(fake.slotUpdate).toHaveBeenCalledWith({ is_booked: true });
-  });
+      const healthy = useSupabase({ rpcResult: rpcOutcome('already_confirmed') });
+      const retry = await postSucceeded();
 
-  it('acks the webhook when a missing buyer email makes the email un-sendable (booking already saved)', async () => {
-    const fake = createFakeSupabase({
-      bookingSelectResult: pendingBooking(),
-      buyerUserResult: { data: { user: null }, error: null },
-    });
-    supabaseMock.getSupabase.mockReturnValue(fake.supabase as unknown as SupabaseClient);
-
-    const { payload, signature } = signedEvent('payment_intent.succeeded', {
-      status: 'succeeded',
+      expect(fake.rpc).toHaveBeenCalledTimes(1);
+      expect(healthy.rpc).toHaveBeenCalledTimes(1);
+      expect(failed.status).toBe(500);
+      expect(retry.status).toBe(200);
+      expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
     });
 
-    const res = await postEvent(payload, signature);
+    it('returns 500 when the confirmation email fails to send', async () => {
+      useSupabase({ rpcResult: rpcOutcome('confirmed') });
+      emailMock.sendBookingConfirmationEmail.mockRejectedValueOnce(new Error('Resend is down'));
 
-    expect(res.status).toBe(200);
-    expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+      const res = await postSucceeded();
+
+      expect(res.status).toBe(500);
+      expect(res.body.error.code).toBe('INTERNAL_ERROR');
+      expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('acks the webhook when a missing buyer email makes the email un-sendable', async () => {
+      useSupabase({
+        rpcResult: rpcOutcome('confirmed'),
+        buyerUserResult: { data: { user: null }, error: null },
+      });
+
+      const res = await postSucceeded();
+
+      expect(res.status).toBe(200);
+      expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+    });
   });
 
   it('leaves the booking pending on payment_intent.payment_failed', async () => {

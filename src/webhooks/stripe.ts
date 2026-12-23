@@ -11,8 +11,8 @@ import { handlePaymentIntentFailed } from './handlers/paymentIntentFailed';
 const router = Router();
 
 // `POST /webhooks/stripe` — Stripe-initiated only.
-// Every failure returns non-2xx so Stripe retries; idempotency is handled by
-// checking current booking status before re-applying state (see handler).
+// Every failure returns non-2xx so Stripe retries; redeliveries are safe
+// because the `confirm_booking` database function is idempotent (see handler).
 router.post('/stripe', async (req, res) => {
   const rawBody = (req as RawBodyRequest).rawBody;
   const signature = req.header('stripe-signature');
@@ -69,7 +69,7 @@ router.post('/stripe', async (req, res) => {
           });
           return;
         }
-        await handlePaymentIntentSucceeded(event, supabase);
+        await handlePaymentIntentSucceeded(event, supabase, stripe);
         break;
       }
       case 'payment_intent.payment_failed':

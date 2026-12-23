@@ -15,6 +15,14 @@ export interface BookingConfirmationEmailData {
 
 const DEFAULT_FROM_EMAIL = 'onboarding@resend.dev';
 
+/**
+ * Resend error messages can echo the recipient address, and the errors thrown
+ * here end up in log lines. Strip anything address-shaped before it does.
+ */
+function redactEmails(message: string): string {
+  return message.replace(/[^\s<>"',;()]+@[^\s<>"',;()]+/g, '[redacted-email]');
+}
+
 function formatAmount(cents: number): string {
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
@@ -203,16 +211,14 @@ export async function sendCancellationEmails(
   ]);
 
   if (buyerResult.error) {
-    throw new Error(`Failed to send buyer cancellation email: ${buyerResult.error.message}`);
+    throw new Error(`Failed to send buyer cancellation email: ${redactEmails(buyerResult.error.message)}`);
   }
   if (sellerResult.error) {
-    throw new Error(`Failed to send seller cancellation email: ${sellerResult.error.message}`);
+    throw new Error(`Failed to send seller cancellation email: ${redactEmails(sellerResult.error.message)}`);
   }
 
   log('info', 'email.booking_cancellation_sent', {
     bookingId: data.bookingId,
-    buyerEmail: data.buyerEmail,
-    sellerEmail: data.sellerEmail,
     cancelledBy: data.cancelledBy,
   });
 
@@ -261,16 +267,14 @@ export async function sendBookingConfirmationEmail(
   ]);
 
   if (buyerResult.error) {
-    throw new Error(`Failed to send buyer confirmation email: ${buyerResult.error.message}`);
+    throw new Error(`Failed to send buyer confirmation email: ${redactEmails(buyerResult.error.message)}`);
   }
   if (sellerResult.error) {
-    throw new Error(`Failed to send seller confirmation email: ${sellerResult.error.message}`);
+    throw new Error(`Failed to send seller confirmation email: ${redactEmails(sellerResult.error.message)}`);
   }
 
   log('info', 'email.booking_confirmation_sent', {
     bookingId: data.bookingId,
-    buyerEmail: data.buyerEmail,
-    sellerEmail: data.sellerEmail,
   });
 
   return true;

@@ -1,11 +1,25 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+
 import { Router } from 'express';
 
 import { getSupabase } from '../lib/supabase';
 import { log } from '../lib/log';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { handleBookingCancelled } from './bookingCancelled';
+import { handleBookingCancelled, parseBookingCancelledPayload } from './bookingCancelled';
 
 const router = Router();
+
+/**
+ * Constant-time token comparison. Hashing first gives both sides a fixed
+ * length, so `timingSafeEqual` never throws and length is not leaked.
+ */
+function tokenMatches(provided: string | undefined, expected: string): boolean {
+  if (provided === undefined) {
+    return false;
+  }
+  const digest = (value: string) => createHash('sha256').update(value).digest();
+  return timingSafeEqual(digest(provided), digest(expected));
+}
 
 /**
  * `POST /notifications/booking-cancelled` — internal app-to-service endpoint.
@@ -30,10 +44,23 @@ router.post('/booking-cancelled', async (req, res) => {
     return;
   }
 
-  if (req.header('x-internal-token') !== token) {
+  if (!tokenMatches(req.header('x-internal-token'), token)) {
     log('warn', 'notification.invalid_token', {});
     res.status(401).json({
       error: { code: 'UNAUTHORIZED', message: 'Invalid internal token' },
+    });
+    return;
+  }
+
+  // Validate only after authenticating, so an unauthenticated caller learns
+  // nothing from validation responses.
+  const payload = parseBookingCancelledPayload(req.body);
+  if (!payload) {
+    res.status(400).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'bookingId must be a UUID and cancelledBy must be "buyer" or "seller"',
+      },
     });
     return;
   }
@@ -48,7 +75,7 @@ router.post('/booking-cancelled', async (req, res) => {
   }
 
   try {
-    await handleBookingCancelled(req.body, supabase as unknown as SupabaseClient);
+    await handleBookingCancelled(payload, supabase as unknown as SupabaseClient);
     res.json({ received: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';

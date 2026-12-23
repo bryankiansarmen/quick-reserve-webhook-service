@@ -14,7 +14,7 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "resend": "^6.18.1",
-    "stripe": "^17.7.0"
+    "stripe": "^22.6.2"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",

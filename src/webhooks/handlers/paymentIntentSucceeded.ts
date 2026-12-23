@@ -1,108 +1,119 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type Stripe from 'stripe';
+import Stripe from 'stripe';
 
 import { log } from '../../lib/log';
 import { sendBookingConfirmation } from './bookingConfirmed';
 
-interface BookingRow {
-  id: string;
-  status: string;
-  slot_id: string;
-  buyer_id: string;
-  listing_id: string;
-  amount_cents: number;
+/** Refund statuses that mean the money is returned or on its way. */
+const ACCEPTED_REFUND_STATUSES = ['succeeded', 'pending', 'requires_action'];
+
+interface ConfirmBookingResult {
+  outcome: string;
+  bookingId: string;
 }
 
 /**
  * Handle `payment_intent.succeeded`.
  *
- * Transitions the matching booking `pending → confirmed` and marks its slot
- * booked (`is_booked = true`). The booking is located by
- * `stripe_payment_intent_id`, which `POST /api/bookings` stores at creation
- * time — more reliable than trusting Payment Intent metadata.
+ * The database function `confirm_booking` finds the booking by payment intent
+ * and applies every booking and slot change in one transaction. This handler
+ * only acts on the outcome it returns:
  *
- * Idempotent: if the booking is already `confirmed` (Stripe redelivered the
- * event), nothing is re-applied, so automatic retries and dashboard replays
- * have no duplicate side effects.
+ * - `confirmed`, `already_confirmed`: send the confirmation email. A
+ *   redelivery sends again because the first send may have failed; Resend
+ *   dedupes repeats. See `sendBookingConfirmation`.
+ * - `cancelled_before_payment`: refund the payment. The booking was never
+ *   confirmed, and its slot may since have been booked by someone else.
+ * - `cancelled_after_payment`: do nothing. Cancelling a paid booking does not
+ *   refund it automatically.
  *
- * The confirmation email is sent on both the fresh and the replay path: a
- * replay is the retry vehicle when the first attempt's email send threw, and
- * duplicate sends are deduped by Resend's idempotency keys. See
- * `sendBookingConfirmation`.
- *
- * Throws on any failure so the router can return non-2xx and let Stripe retry.
+ * Throws on anything else, and on any failure, so the router can return
+ * non-2xx and let Stripe retry.
  */
 export async function handlePaymentIntentSucceeded(
   event: Stripe.Event,
-  supabase: SupabaseClient
+  supabase: SupabaseClient,
+  stripe: Stripe
 ): Promise<void> {
-  const paymentIntent = event.data.object as Stripe.PaymentIntent;
-  const paymentIntentId = paymentIntent.id;
+  const paymentIntentId = (event.data.object as Stripe.PaymentIntent).id;
+  const { outcome, bookingId } = await confirmBooking(paymentIntentId, supabase);
 
-  const { data, error } = await supabase
-    .from('bookings')
-    .select('id, status, slot_id, buyer_id, listing_id, amount_cents')
-    .eq('stripe_payment_intent_id', paymentIntentId)
-    .single();
+  switch (outcome) {
+    case 'confirmed':
+    case 'already_confirmed':
+      await sendBookingConfirmation(bookingId, supabase);
+      log('info', outcome === 'confirmed' ? 'webhook.booking_confirmed' : 'webhook.idempotent', {
+        paymentIntentId,
+        bookingId,
+      });
+      return;
+    case 'cancelled_before_payment':
+      await refundLatePayment(paymentIntentId, bookingId, stripe);
+      return;
+    case 'cancelled_after_payment':
+      log('info', 'webhook.booking_already_cancelled', { paymentIntentId, bookingId });
+      return;
+    default:
+      throw new Error(`Unrecognised confirm_booking outcome for payment intent ${paymentIntentId}`);
+  }
+}
 
-  if (error || !data) {
+async function confirmBooking(
+  paymentIntentId: string,
+  supabase: SupabaseClient
+): Promise<ConfirmBookingResult> {
+  const { data, error } = await supabase.rpc('confirm_booking', {
+    p_payment_intent_id: paymentIntentId,
+  });
+
+  if (error) {
+    throw new Error(`confirm_booking failed for payment intent ${paymentIntentId}: ${error.message}`);
+  }
+
+  const result = data as { outcome?: unknown; booking_id?: unknown } | null;
+  if (result?.outcome === 'not_found') {
     throw new Error(`No booking found for payment intent ${paymentIntentId}`);
   }
+  if (typeof result?.outcome !== 'string' || typeof result.booking_id !== 'string') {
+    throw new Error(`Malformed confirm_booking result for payment intent ${paymentIntentId}`);
+  }
 
-  const booking = data as BookingRow;
+  return { outcome: result.outcome, bookingId: result.booking_id };
+}
 
-  if (booking.status === 'confirmed') {
-    // Stripe redelivered an event we already processed — no booking write.
-    // Self-heal the slot: if a previous attempt partially failed (booking
-    // confirmed but the slot update errored before the handler returned
-    // non-2xx), ensure the slot ends up booked. Writing only when needed keeps
-    // a fully-processed replay a zero-write no-op.
-    const { data: slot, error: slotFetchError } = await supabase
-      .from('availability_slots')
-      .select('is_booked')
-      .eq('id', booking.slot_id)
-      .single();
-
-    if (slotFetchError || !slot || !slot.is_booked) {
-      const { error: slotError } = await supabase
-        .from('availability_slots')
-        .update({ is_booked: true })
-        .eq('id', booking.slot_id);
-
-      if (slotError) {
-        throw new Error(`Failed to mark slot ${booking.slot_id} booked: ${slotError.message}`);
-      }
+/**
+ * Refund a payment that arrived after its booking was cancelled.
+ *
+ * `confirm_booking` returns the same outcome on every redelivery. The
+ * idempotency key covers retries until Stripe expires it; after that, Stripe
+ * rejects the repeat as already refunded, which is the state we want.
+ *
+ * Stripe can also return a refund that did not go through (`failed` or
+ * `canceled`), so any status that is not accepted throws.
+ */
+async function refundLatePayment(
+  paymentIntentId: string,
+  bookingId: string,
+  stripe: Stripe
+): Promise<void> {
+  let refund: Stripe.Refund;
+  try {
+    refund = await stripe.refunds.create(
+      { payment_intent: paymentIntentId },
+      { idempotencyKey: `refund-cancelled-${bookingId}` }
+    );
+  } catch (err) {
+    if (err instanceof Stripe.errors.StripeError && err.code === 'charge_already_refunded') {
+      log('info', 'webhook.late_payment_already_refunded', { paymentIntentId, bookingId });
+      return;
     }
-
-    await sendBookingConfirmation(booking, supabase);
-
-    log('info', 'webhook.idempotent', { paymentIntentId, bookingId: booking.id });
-    return;
+    throw err;
   }
 
-  const { error: bookingError } = await supabase
-    .from('bookings')
-    .update({ status: 'confirmed' })
-    .eq('id', booking.id);
-
-  if (bookingError) {
-    throw new Error(`Failed to confirm booking ${booking.id}: ${bookingError.message}`);
+  const meta = { paymentIntentId, bookingId, refundId: refund.id, status: refund.status };
+  if (!refund.status || !ACCEPTED_REFUND_STATUSES.includes(refund.status)) {
+    log('error', 'webhook.late_payment_refund_unsuccessful', meta);
+    throw new Error(`Refund ${refund.id} for booking ${bookingId} has status ${refund.status}`);
   }
-
-  const { error: slotError } = await supabase
-    .from('availability_slots')
-    .update({ is_booked: true })
-    .eq('id', booking.slot_id);
-
-  if (slotError) {
-    throw new Error(`Failed to mark slot ${booking.slot_id} booked: ${slotError.message}`);
-  }
-
-  await sendBookingConfirmation(booking, supabase);
-
-  log('info', 'webhook.booking_confirmed', {
-    paymentIntentId,
-    bookingId: booking.id,
-    slotId: booking.slot_id,
-  });
+  log('info', 'webhook.late_payment_refunded', meta);
 }
