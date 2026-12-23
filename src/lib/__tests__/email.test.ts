@@ -328,7 +328,7 @@ describe('sendRequestClosedEmail', () => {
     ],
     [
       'payment_failed' as const,
-      "We couldn't complete the payment before the card hold expired. Your card was not charged and the hold will be released.",
+      "We couldn't complete the payment in time. Your card was not charged and the hold will be released.",
     ],
   ])('emails the buyer when the reason is %s', async (reason, message) => {
     await expect(sendRequestClosedEmail({ ...data, reason })).resolves.toBe(true);

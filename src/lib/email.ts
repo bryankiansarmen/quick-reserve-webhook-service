@@ -386,7 +386,7 @@ const REQUEST_CLOSED_MESSAGES = {
   expired:
     "The host didn't respond in time. Your card was not charged and the hold will be released.",
   payment_failed:
-    "We couldn't complete the payment before the card hold expired. Your card was not charged and the hold will be released.",
+    "We couldn't complete the payment in time. Your card was not charged and the hold will be released.",
 };
 
 /**
