@@ -48,6 +48,7 @@ const BOOKING_ROW = {
   amount_cents: 8500,
   buyer_id: BUYER_ID,
   authorized_at: '2026-07-20T09:00:00.000Z' as string | null,
+  accepted_at: null as string | null,
   slot: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
   buyer: { full_name: 'Buyer User' },
   listing: {
@@ -749,6 +750,27 @@ describe('POST /webhooks/stripe', () => {
         });
       }
     );
+
+    it.each([
+      ['expired', 'payment_failed'],
+      ['declined', 'declined'],
+    ])('closes an accepted request that was %s with reason %s', async (cancelReason, reason) => {
+      useSupabase({
+        rpcResult: releaseOutcome(cancelReason),
+        bookingResult: {
+          data: { ...BOOKING_ROW, accepted_at: '2026-07-21T09:00:00.000Z' },
+          error: null,
+        },
+      });
+
+      const res = await postCanceled();
+
+      expect(res.status).toBe(200);
+      expect(emailMock.sendRequestClosedEmail).toHaveBeenCalledTimes(1);
+      expect(emailMock.sendRequestClosedEmail).toHaveBeenCalledWith(
+        expect.objectContaining({ bookingId: BOOKING_ID, reason })
+      );
+    });
 
     // The event carries a charge here, as it does after a declined card, so the
     // charge alone must not count as a hold.

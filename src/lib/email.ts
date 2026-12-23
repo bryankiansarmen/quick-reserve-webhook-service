@@ -385,14 +385,17 @@ const REQUEST_CLOSED_MESSAGES = {
     "The host couldn't accept your request. Your card was not charged and the hold will be released.",
   expired:
     "The host didn't respond in time. Your card was not charged and the hold will be released.",
+  payment_failed:
+    "We couldn't complete the payment before the card hold expired. Your card was not charged and the hold will be released.",
 };
 
 /**
- * Tell the Buyer that their request was declined or went unanswered. Same
- * contract as `sendBookingRequestEmails`, for one recipient.
+ * Tell the Buyer that their request was declined, went unanswered, or was
+ * accepted but could not be charged. Same contract as
+ * `sendBookingRequestEmails`, for one recipient.
  */
 export async function sendRequestClosedEmail(
-  data: BookingConfirmationEmailData & { reason: 'declined' | 'expired' }
+  data: BookingConfirmationEmailData & { reason: 'declined' | 'expired' | 'payment_failed' }
 ): Promise<boolean> {
   const resend = getResend();
   if (!resend) {

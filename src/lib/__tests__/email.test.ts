@@ -326,7 +326,11 @@ describe('sendRequestClosedEmail', () => {
       'expired' as const,
       "The host didn't respond in time. Your card was not charged and the hold will be released.",
     ],
-  ])('emails only the buyer when the request was %s', async (reason, message) => {
+    [
+      'payment_failed' as const,
+      "We couldn't complete the payment before the card hold expired. Your card was not charged and the hold will be released.",
+    ],
+  ])('emails only the buyer when the reason is %s', async (reason, message) => {
     await expect(sendRequestClosedEmail({ ...data, reason })).resolves.toBe(true);
 
     expect(send).toHaveBeenCalledTimes(1);

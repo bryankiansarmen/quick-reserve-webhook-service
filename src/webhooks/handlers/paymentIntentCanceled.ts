@@ -17,7 +17,7 @@ interface ReleaseBookingResult {
  *
  * The database function `release_booking` records it, and cancels the booking
  * if it was still pending. The buyer is emailed only when their request was
- * declined or went unanswered; whoever cancels a booking already knows.
+ * declined or expired, not when a person cancelled the booking.
  *
  * `not_found` is acknowledged: the web app cancels the intent when it could
  * not create the booking. Throws on any failure so that Stripe retries.
@@ -80,12 +80,29 @@ async function releaseBooking(
   };
 }
 
+/**
+ * Email the buyer that their request is closed, if they had one.
+ *
+ * A checkout abandoned before the card was held also ends as `expired`, but
+ * the host never saw a request. The intent cannot tell the two apart, because
+ * its `latest_charge` is also set after a declined card; `authorized_at` can.
+ * A request that expired after the host accepted it failed on the payment.
+ */
 async function notifyRequestClosed(
   bookingId: string,
-  reason: 'declined' | 'expired',
+  cancelReason: 'declined' | 'expired',
   supabase: SupabaseClient
 ): Promise<void> {
-  if (!(await wasHoldRecorded(bookingId, supabase))) {
+  const { data, error } = await supabase
+    .from('bookings')
+    .select('authorized_at, accepted_at')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Failed to load booking ${bookingId}: ${error.message}`);
+  }
+  if (!data?.authorized_at) {
     return;
   }
 
@@ -95,23 +112,6 @@ async function notifyRequestClosed(
   }
 
   const { status: _status, ...emailData } = parties;
+  const reason = cancelReason === 'expired' && data.accepted_at ? 'payment_failed' : cancelReason;
   await sendRequestClosedEmail({ ...emailData, reason });
-}
-
-/**
- * A checkout abandoned before the card was held also ends as `expired`, but
- * the host never saw a request. The intent cannot tell the two apart, because
- * its `latest_charge` is also set after a declined card; `authorized_at` can.
- */
-async function wasHoldRecorded(bookingId: string, supabase: SupabaseClient): Promise<boolean> {
-  const { data, error } = await supabase
-    .from('bookings')
-    .select('authorized_at')
-    .eq('id', bookingId)
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(`Failed to load booking ${bookingId}: ${error.message}`);
-  }
-  return Boolean(data?.authorized_at);
 }

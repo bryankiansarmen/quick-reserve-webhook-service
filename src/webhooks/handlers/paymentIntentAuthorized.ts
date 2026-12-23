@@ -1,9 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import Stripe from 'stripe';
+import type Stripe from 'stripe';
 
 import { loadBookingParties } from '../../lib/bookingParties';
 import { sendBookingRequestEmails } from '../../lib/email';
 import { log } from '../../lib/log';
+import { releaseHold } from '../../lib/releaseHold';
 
 interface AuthorizeBookingResult {
   outcome: string;
@@ -59,6 +60,7 @@ export async function handlePaymentIntentAuthorized(
       });
       return;
     case 'cancelled':
+      // If the card was already charged, the payment_intent.succeeded handler refunds it.
       await releaseHold(paymentIntentId, bookingId, stripe);
       return;
     case 'already_confirmed':
@@ -130,35 +132,4 @@ async function sendRequestEmails(
 
   const { status: _status, ...emailData } = parties;
   await sendBookingRequestEmails({ ...emailData, respondBy });
-}
-
-/**
- * Cancel the payment intent so the hold leaves the buyer's card.
- *
- * Stripe refuses to cancel an intent that is already cancelled, which is the
- * state we want, or that has succeeded, which the `payment_intent.succeeded`
- * handler refunds. Any other refusal throws.
- */
-async function releaseHold(
-  paymentIntentId: string,
-  bookingId: string,
-  stripe: Stripe
-): Promise<void> {
-  try {
-    await stripe.paymentIntents.cancel(paymentIntentId);
-  } catch (err) {
-    if (
-      !(err instanceof Stripe.errors.StripeError) ||
-      err.code !== 'payment_intent_unexpected_state'
-    ) {
-      throw err;
-    }
-    const { status } = await stripe.paymentIntents.retrieve(paymentIntentId);
-    if (status !== 'canceled' && status !== 'succeeded') {
-      throw err;
-    }
-    log('info', 'webhook.hold_already_settled', { paymentIntentId, bookingId, status });
-    return;
-  }
-  log('info', 'webhook.hold_released', { paymentIntentId, bookingId });
 }

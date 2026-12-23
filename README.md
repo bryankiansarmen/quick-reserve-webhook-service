@@ -9,7 +9,8 @@ emails via Resend using the Supabase service-role key.
 ## What It Does
 
 - **Stripe webhooks** — verifies signatures and drives payment-state transitions
-  (`payment_intent.succeeded`, `payment_intent.payment_failed`) on bookings. Idempotent:
+  (`payment_intent.succeeded`, `payment_intent.payment_failed`,
+  `payment_intent.amount_capturable_updated`, `payment_intent.canceled`) on bookings. Idempotent:
   booking state is only re-applied if the current status requires it.
 - **Internal notifications** — an authenticated endpoint the Next.js app calls to
   send booking-cancellation emails. Email delivery is best-effort by design: the
