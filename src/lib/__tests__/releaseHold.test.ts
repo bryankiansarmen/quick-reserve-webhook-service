@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Stripe from 'stripe';
 
 import { releaseHold } from '../releaseHold';
@@ -17,6 +17,12 @@ const invalidRequest = (code?: string) =>
 beforeEach(() => {
   cancel.mockReset();
   retrieve.mockReset();
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe('releaseHold', () => {
@@ -39,6 +45,21 @@ describe('releaseHold', () => {
 
     await expect(releaseHold('pi_1', 'booking-1', stripe)).resolves.toBe(status);
     expect(retrieve).toHaveBeenCalledWith('pi_1');
+  });
+
+  it('treats an intent unknown to Stripe as canceled and warns with ids only', async () => {
+    cancel.mockRejectedValue(invalidRequest('resource_missing'));
+
+    await expect(releaseHold('pi_1', 'booking-1', stripe)).resolves.toBe('canceled');
+
+    expect(retrieve).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(vi.mocked(console.warn).mock.calls[0][0])).toMatchObject({
+      level: 'warn',
+      event: 'hold.intent_missing',
+      meta: { paymentIntentId: 'pi_1', bookingId: 'booking-1' },
+    });
+    expect(vi.mocked(console.warn).mock.calls[0][0]).not.toContain('You cannot cancel');
   });
 
   it('rethrows the refusal when the intent is in any other status', async () => {

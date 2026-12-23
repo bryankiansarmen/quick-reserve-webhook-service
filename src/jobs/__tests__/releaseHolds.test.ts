@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type Stripe from 'stripe';
+import Stripe from 'stripe';
 
 import { releaseHolds, startReleaseHolds } from '../releaseHolds';
 import { releaseHold } from '../../lib/releaseHold';
@@ -163,6 +163,28 @@ describe('releaseHolds', () => {
     const logged = JSON.stringify(vi.mocked(console.error).mock.calls);
     expect(logged).toContain('b2');
     expect(logged).not.toContain('stripe down');
+  });
+
+  it('marks a booking whose intent Stripe does not know, so it leaves the sweep', async () => {
+    const h = makeSupabase({ rows: rows('b1') });
+    const actual = await vi.importActual<typeof import('../../lib/releaseHold')>(
+      '../../lib/releaseHold'
+    );
+    vi.mocked(releaseHold).mockImplementation(actual.releaseHold);
+    const missing = new Stripe.errors.StripeInvalidRequestError({
+      type: 'invalid_request_error',
+      code: 'resource_missing',
+      message: 'No such payment_intent',
+    });
+    const cancel = vi.fn().mockRejectedValue(missing);
+    const retrieve = vi.fn().mockRejectedValue(missing);
+
+    await expect(
+      releaseHolds(h.supabase, { paymentIntents: { cancel, retrieve } } as unknown as Stripe)
+    ).resolves.toEqual({ released: 1, failed: 0 });
+
+    expect(refundLatePayment).not.toHaveBeenCalled();
+    expect(h.updateCalls.map((c) => c.values)).toEqual([{ hold_released_at: expect.any(String) }]);
   });
 
   it('moves a failed booking to the back of the queue with a guarded no-op update', async () => {
