@@ -828,6 +828,25 @@ describe('POST /webhooks/stripe', () => {
       expect(emailMock.sendRequestClosedEmail).not.toHaveBeenCalled();
     });
 
+    it('sends again on redelivery after a failed send, leaving duplicates to the idempotency keys', async () => {
+      useSupabase({
+        rpcResult: releaseOutcome('expired'),
+        bookingResult: {
+          data: { ...BOOKING_ROW, accepted_at: '2026-07-21T09:00:00.000Z' },
+          error: null,
+        },
+      });
+      emailMock.sendRequestClosedEmail.mockRejectedValueOnce(new Error('Resend is down'));
+
+      expect((await postCanceled()).status).toBe(500);
+      expect((await postCanceled()).status).toBe(200);
+
+      expect(emailMock.sendRequestClosedEmail).toHaveBeenCalledTimes(2);
+      const [first, second] = emailMock.sendRequestClosedEmail.mock.calls;
+      expect(second).toEqual(first);
+      expect(second[0]).toMatchObject({ bookingId: BOOKING_ID, reason: 'payment_failed' });
+    });
+
     it('returns 500 when the closed email fails to send', async () => {
       useSupabase({ rpcResult: releaseOutcome('declined') });
       emailMock.sendRequestClosedEmail.mockRejectedValueOnce(new Error('Resend is down'));

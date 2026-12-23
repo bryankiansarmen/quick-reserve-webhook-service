@@ -16,8 +16,9 @@ interface ReleaseBookingResult {
  * Handle `payment_intent.canceled`: nothing is held or charged any more.
  *
  * The database function `release_booking` records it, and cancels the booking
- * if it was still pending. The buyer is emailed only when their request was
- * declined or expired, not when a person cancelled the booking.
+ * if it was still pending. Emails go out only when the request was declined or
+ * expired, not when a person cancelled the booking: to the buyer, and also to
+ * the host when they had accepted a request that then went unpaid.
  *
  * `not_found` is acknowledged: the web app cancels the intent when it could
  * not create the booking. Throws on any failure so that Stripe retries.
@@ -81,7 +82,8 @@ async function releaseBooking(
 }
 
 /**
- * Email the buyer that their request is closed, if they had one.
+ * Email that a request is closed, if there was one: the buyer, and the host too
+ * when it failed on the payment.
  *
  * A checkout abandoned before the card was held also ends as `expired`, but
  * the host never saw a request. The intent cannot tell the two apart, because
