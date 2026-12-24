@@ -25,6 +25,7 @@ const data = {
   listingTitle: 'Sunlit Photography Studio',
   slotStart: '2026-08-01T10:00:00.000Z',
   slotEnd: '2026-08-01T12:00:00.000Z',
+  timeZone: 'Asia/Manila',
   amountCents: 8500,
 };
 
@@ -261,7 +262,7 @@ describe('sendBookingRequestEmails', () => {
     expect(body).toContain(
       'There is a hold on your card for $85.00. You will be charged only if the host accepts.'
     );
-    expect(body).toMatch(/The host has until Jul 30, 2026, 6:30\sPM UTC to respond\./);
+    expect(body).toMatch(/The host has until Jul 31, 2026, 2:30 AM GMT\+8 to respond\./);
     expect(body).toContain('booking-123');
   });
 
@@ -270,7 +271,7 @@ describe('sendBookingRequestEmails', () => {
 
     const body = send.mock.calls[1][0][part] as string;
     expect(body).toMatch(
-      /Accept or decline it from your seller dashboard by Jul 30, 2026, 6:30\sPM UTC\./
+      /Accept or decline it from your seller dashboard by Jul 31, 2026, 2:30 AM GMT\+8\./
     );
     expect(body).toContain('booking-123');
   });
@@ -425,6 +426,62 @@ describe('sendRequestClosedEmail', () => {
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain('request closed email');
     expect((error as Error).message).not.toContain('@example.com');
+  });
+});
+
+describe('times in emails', () => {
+  beforeEach(() => resendMock.getResend.mockReturnValue(resendInstance));
+  afterEach(() => vi.restoreAllMocks());
+
+  const slot = {
+    ...data,
+    slotStart: '2026-12-28T02:00:00Z',
+    slotEnd: '2026-12-28T04:00:00Z',
+  };
+
+  const row = (label: string, value: string) =>
+    new RegExp(`>${label}</td>\\s*<td[^>]*>${value.replace('+', '\\+')}</td>`);
+
+  it.each([
+    ['confirmation', () => sendBookingConfirmationEmail(slot)],
+    ['cancellation', () => sendCancellationEmails({ ...slot, cancelledBy: 'buyer' })],
+    [
+      'request',
+      () => sendBookingRequestEmails({ ...slot, respondBy: '2026-12-27T02:00:00Z' }),
+    ],
+    ['request closed', () => sendRequestClosedEmail({ ...slot, reason: 'payment_failed' })],
+  ])('shows venue time with its zone in the %s emails', async (_name, sendEmails) => {
+    await sendEmails();
+
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [message] of send.mock.calls) {
+      expect(message.html).toMatch(row('Start', 'Dec 28, 2026, 10:00 AM GMT+8'));
+      expect(message.html).toMatch(row('End', 'Dec 28, 2026, 12:00 PM GMT+8'));
+      expect(`${message.html} ${message.text}`).not.toContain('UTC');
+    }
+  });
+
+  it("uses the listing's own zone", async () => {
+    await sendBookingConfirmationEmail({
+      ...slot,
+      slotStart: '2026-12-28T15:00:00Z',
+      timeZone: 'America/New_York',
+    });
+
+    expect(send.mock.calls[0][0].html).toMatch(row('Start', 'Dec 28, 2026, 10:00 AM GMT-5'));
+  });
+
+  it('writes a plain space where ICU puts a narrow no-break space', async () => {
+    vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(function () {
+      return { format: () => '10:00\u202fAM' } as unknown as Intl.DateTimeFormat;
+    });
+
+    await sendBookingRequestEmails({ ...slot, respondBy: '2026-12-27T02:00:00Z' });
+
+    for (const [message] of send.mock.calls) {
+      expect(message.html).toContain('10:00 AM');
+      expect(`${message.html} ${message.text}`).not.toContain('\u202f');
+    }
   });
 });
 

@@ -16,6 +16,7 @@ const BOOKING_ROW = {
   buyer: { full_name: 'Buyer User' },
   listing: {
     title: 'Sunlit Photography Studio',
+    time_zone: 'America/New_York',
     seller_id: SELLER_ID,
     seller: { full_name: 'Seller User' },
   },
@@ -72,13 +73,14 @@ describe('loadBookingParties', () => {
       sellerEmail: 'seller@example.com',
       sellerName: 'Seller User',
       listingTitle: 'Sunlit Photography Studio',
+      timeZone: 'America/New_York',
       slotStart: '2026-08-01T10:00:00.000Z',
       slotEnd: '2026-08-01T12:00:00.000Z',
       amountCents: 8500,
     });
     expect(fake.from).toHaveBeenCalledTimes(1);
     expect(fake.from).toHaveBeenCalledWith('bookings');
-    expect(fake.select).toHaveBeenCalledWith(expect.stringContaining('listing:listings('));
+    expect(fake.select).toHaveBeenCalledWith(expect.stringMatching(/listing:listings\([^()]*\btime_zone\b/));
     expect(fake.eq).toHaveBeenCalledWith('id', BOOKING_ID);
     expect(fake.getUserById).toHaveBeenCalledTimes(2);
     expect(fake.getUserById).toHaveBeenCalledWith(BUYER_ID);

@@ -25,7 +25,7 @@ interface BookingRow {
   buyer_id: string;
   slot: { start_time: string; end_time: string } | null;
   buyer: { full_name: string } | null;
-  listing: { title: string; seller_id: string; seller: { full_name: string } | null } | null;
+  listing: { title: string; time_zone: string; seller_id: string; seller: { full_name: string } | null } | null;
 }
 
 interface FakeSupabase {
@@ -87,6 +87,7 @@ function cancelledBooking(): { data: BookingRow; error: null } {
       buyer: { full_name: 'Buyer User' },
       listing: {
         title: 'Sunlit Photography Studio',
+        time_zone: 'Asia/Manila',
         seller_id: SELLER_ID,
         seller: { full_name: 'Seller User' },
       },
@@ -204,6 +205,7 @@ describe('POST /notifications/booking-cancelled', () => {
       sellerEmail: 'seller@example.com',
       sellerName: 'Seller User',
       listingTitle: 'Sunlit Photography Studio',
+      timeZone: 'Asia/Manila',
       slotStart: '2026-08-01T10:00:00.000Z',
       slotEnd: '2026-08-01T12:00:00.000Z',
       amountCents: 8500,

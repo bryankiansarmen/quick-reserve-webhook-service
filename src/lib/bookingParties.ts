@@ -14,6 +14,7 @@ interface BookingRow {
   buyer: { full_name: string } | null;
   listing: {
     title: string;
+    time_zone: string;
     seller_id: string;
     seller: { full_name: string } | null;
   } | null;
@@ -38,7 +39,7 @@ export async function loadBookingParties(
       `id, status, amount_cents, buyer_id,
        slot:availability_slots(start_time, end_time),
        buyer:profiles(full_name),
-       listing:listings(title, seller_id, seller:profiles(full_name))`
+       listing:listings(title, time_zone, seller_id, seller:profiles(full_name))`
     )
     .eq('id', bookingId)
     .maybeSingle();
@@ -82,6 +83,7 @@ export async function loadBookingParties(
     listingTitle: listing.title,
     slotStart: slot.start_time,
     slotEnd: slot.end_time,
+    timeZone: listing.time_zone,
     amountCents: booking.amount_cents,
   };
 }
