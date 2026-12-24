@@ -65,7 +65,7 @@ describe('email output is pinned', () => {
     expect(sentMessages()).toMatchSnapshot();
   });
 
-  it.each(['declined', 'expired', 'payment_failed'] as const)(
+  it.each(['declined', 'expired', 'payment_failed', 'payment_refunded'] as const)(
     'request closed emails for %s',
     async (reason) => {
       await sendRequestClosedEmail({ ...data, reason });

@@ -416,6 +416,42 @@ describe('sendRequestClosedEmail', () => {
     });
   });
 
+  describe('when the reason is payment_refunded', () => {
+    const refunded = { ...data, reason: 'payment_refunded' as const };
+
+    it('emails the buyer and the seller, each with their own idempotency key', async () => {
+      await expect(sendRequestClosedEmail(refunded)).resolves.toBe(true);
+
+      expect(send).toHaveBeenCalledTimes(2);
+      const [buyerCall, sellerCall] = send.mock.calls;
+      expect(buyerCall[0]).toMatchObject({
+        to: 'buyer@example.com',
+        subject: 'Booking request closed: Sunlit Photography Studio',
+      });
+      expect(buyerCall[1]).toEqual({ idempotencyKey: 'booking-request-refunded-buyer-booking-123' });
+      expect(sellerCall[0]).toMatchObject({
+        to: 'seller@example.com',
+        subject: 'Booking not confirmed: Sunlit Photography Studio',
+      });
+      expect(sellerCall[1]).toEqual({ idempotencyKey: 'booking-request-refunded-seller-booking-123' });
+    });
+
+    it('tells both about the refund and never says the card was not charged', async () => {
+      await sendRequestClosedEmail(refunded);
+
+      const [buyer, seller] = send.mock.calls.map(([email]) => email);
+      expect(buyer.text).toContain(
+        "Your payment didn't reach us in time, so the booking is not confirmed. We are refunding the full amount to your card."
+      );
+      expect(seller.text).toContain(
+        "You accepted Buyer User's request, but the payment didn't reach us in time, so the booking is not confirmed. The buyer is being refunded in full."
+      );
+      for (const { text, html } of [buyer, seller]) {
+        expect(`${text} ${html}`).not.toMatch(/not charged/i);
+      }
+    });
+  });
+
   it('throws a redacted error when the send fails', async () => {
     send.mockResolvedValueOnce(rejected('rejected buyer@example.com'));
 
