@@ -53,11 +53,15 @@ emails via Resend using the Supabase service-role key.
    | `STRIPE_SECRET_KEY` | Stripe secret key (test mode) |
    | `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret (`whsec_...`) |
    | `RESEND_API_KEY` | Resend API key for email delivery |
-   | `FROM_EMAIL` | Sender override (defaults to `onboarding@resend.dev`) |
+   | `FROM_EMAIL` | Sender address (defaults to `onboarding@resend.dev`, see below) |
    | `INTERNAL_NOTIFICATION_TOKEN` | Shared secret verified on `x-internal-token`; must match the Next.js app's value |
 
    `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `STRIPE_SECRET_KEY` are required
    to boot. The feature-level vars are validated at runtime and warn if unset.
+
+   Resend's `onboarding@resend.dev` test sender delivers only to the address of your own Resend
+   account. Emails to anyone else are skipped and logged as `email.recipient_refused`. To reach
+   everyone, verify a domain in Resend and set `FROM_EMAIL` to an address on it.
 
 3. Start the dev server (watch mode):
 
