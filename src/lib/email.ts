@@ -11,6 +11,8 @@ export interface BookingConfirmationEmailData {
   listingTitle: string;
   slotStart: string;
   slotEnd: string;
+  /** IANA time zone of the venue. */
+  timeZone: string;
   amountCents: number;
 }
 
@@ -35,13 +37,22 @@ function formatAmount(cents: number): string {
   }).format(cents / 100);
 }
 
-function formatSlotTime(iso: string): string {
-  const date = new Date(iso);
+/**
+ * Venue time with its zone, e.g. `Dec 28, 2026, 10:00 AM GMT+8`. Some ICU
+ * versions put a narrow no-break space before AM and PM.
+ */
+function formatVenueTime(iso: string, timeZone: string): string {
   return new Intl.DateTimeFormat('en-US', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-    timeZone: 'UTC',
-  }).format(date);
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'shortOffset',
+    timeZone,
+  })
+    .format(new Date(iso))
+    .replace(/\u202f/g, ' ');
 }
 
 type BookingRows = [label: string, value: string][];
@@ -49,8 +60,8 @@ type BookingRows = [label: string, value: string][];
 function slotRows(data: BookingConfirmationEmailData, options: { total: boolean }): BookingRows {
   return [
     ['Listing', data.listingTitle],
-    ['Start', `${formatSlotTime(data.slotStart)} UTC`],
-    ['End', `${formatSlotTime(data.slotEnd)} UTC`],
+    ['Start', formatVenueTime(data.slotStart, data.timeZone)],
+    ['End', formatVenueTime(data.slotEnd, data.timeZone)],
     ...(options.total ? ([['Total', formatAmount(data.amountCents)]] as BookingRows) : []),
     ['Booking ref', data.bookingId],
   ];
@@ -256,7 +267,7 @@ function renderRequestEmail(
 export async function sendBookingRequestEmails(
   data: BookingConfirmationEmailData & { respondBy: string }
 ): Promise<boolean> {
-  const deadline = `${formatSlotTime(data.respondBy)} UTC`;
+  const deadline = formatVenueTime(data.respondBy, data.timeZone);
   const buyerParagraphs = [
     `Your request to book ${data.listingTitle} was sent to the host.`,
     `There is a hold on your card for ${formatAmount(data.amountCents)}. You will be charged only if the host accepts.`,

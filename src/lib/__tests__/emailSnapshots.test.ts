@@ -24,6 +24,7 @@ const data = {
   listingTitle: '<b>Loft & Co</b>',
   slotStart: '2026-08-01T10:00:00.000Z',
   slotEnd: '2026-08-01T12:00:00.000Z',
+  timeZone: 'Asia/Manila',
   amountCents: 8500,
 };
 
