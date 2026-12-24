@@ -1,6 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type Stripe from 'stripe';
 
+import { loadBookingParties } from '../../lib/bookingParties';
+import { sendRequestClosedEmail } from '../../lib/email';
 import { log } from '../../lib/log';
 import { refundLatePayment } from '../../lib/refundLatePayment';
 import { sendBookingConfirmation } from './bookingConfirmed';
@@ -21,7 +23,9 @@ interface ConfirmBookingResult {
  *   redelivery sends again because the first send may have failed; Resend
  *   dedupes repeats. See `sendBookingConfirmation`.
  * - `cancelled_before_payment`: refund the payment. The booking was never
- *   confirmed, and its slot may since have been booked by someone else.
+ *   confirmed, and its slot may since have been booked by someone else. Then,
+ *   if the host had accepted the request and it expired unpaid, email both
+ *   parties that the payment was refunded.
  * - `cancelled_after_payment`: do nothing. Cancelling a paid booking does not
  *   refund it automatically.
  *
@@ -47,6 +51,7 @@ export async function handlePaymentIntentSucceeded(
       return;
     case 'cancelled_before_payment':
       await refundLatePayment(paymentIntentId, bookingId, stripe);
+      await notifyLatePaymentRefunded(bookingId, supabase);
       return;
     case 'cancelled_after_payment':
       log('info', 'webhook.booking_already_cancelled', { paymentIntentId, bookingId });
@@ -77,4 +82,37 @@ async function confirmBooking(
   }
 
   return { outcome: result.outcome, bookingId: result.booking_id };
+}
+
+/**
+ * Email both parties that a payment which arrived too late was refunded.
+ *
+ * Only for a request the host accepted that then expired. A buyer or seller
+ * cancellation has its own email, and without `accepted_at`
+ * the host never accepted anything.
+ */
+async function notifyLatePaymentRefunded(
+  bookingId: string,
+  supabase: SupabaseClient
+): Promise<void> {
+  const { data, error } = await supabase
+    .from('bookings')
+    .select('accepted_at, cancel_reason')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Failed to load booking ${bookingId}: ${error.message}`);
+  }
+  if (!data?.accepted_at || data.cancel_reason !== 'expired') {
+    return;
+  }
+
+  const parties = await loadBookingParties(bookingId, supabase);
+  if (!parties) {
+    return;
+  }
+
+  const { status: _status, ...emailData } = parties;
+  await sendRequestClosedEmail({ ...emailData, reason: 'payment_refunded' });
 }

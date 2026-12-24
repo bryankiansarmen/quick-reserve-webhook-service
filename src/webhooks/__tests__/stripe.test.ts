@@ -49,6 +49,7 @@ const BOOKING_ROW = {
   buyer_id: BUYER_ID,
   authorized_at: '2026-07-20T09:00:00.000Z' as string | null,
   accepted_at: null as string | null,
+  cancel_reason: null as string | null,
   slot: { start_time: '2026-08-01T10:00:00.000Z', end_time: '2026-08-01T12:00:00.000Z' },
   buyer: { full_name: 'Buyer User' },
   listing: {
@@ -484,6 +485,97 @@ describe('POST /webhooks/stripe', () => {
 
       expect(res.status).toBe(200);
       expect(emailMock.sendBookingConfirmationEmail).not.toHaveBeenCalled();
+    });
+
+    describe('when a late payment is refunded', () => {
+      const ACCEPTED_AT = '2026-07-21T09:00:00.000Z';
+
+      function useCancelledBooking(accepted_at: string | null, cancel_reason: string | null) {
+        useSupabase({
+          rpcResult: rpcOutcome('cancelled_before_payment'),
+          bookingResult: {
+            data: { ...BOOKING_ROW, status: 'cancelled', accepted_at, cancel_reason },
+            error: null,
+          },
+        });
+      }
+
+      it('emails both parties of an accepted request, after the refund', async () => {
+        useCancelledBooking(ACCEPTED_AT, 'expired');
+
+        const res = await postSucceeded();
+
+        expect(res.status).toBe(200);
+        expect(emailMock.sendRequestClosedEmail).toHaveBeenCalledTimes(1);
+        expect(emailMock.sendRequestClosedEmail).toHaveBeenCalledWith({
+          bookingId: BOOKING_ID,
+          buyerEmail: 'buyer@example.com',
+          buyerName: 'Buyer User',
+          sellerEmail: 'seller@example.com',
+          sellerName: 'Seller User',
+          listingTitle: 'Sunlit Photography Studio',
+          timeZone: 'Asia/Manila',
+          slotStart: '2026-08-01T10:00:00.000Z',
+          slotEnd: '2026-08-01T12:00:00.000Z',
+          amountCents: 8500,
+          reason: 'payment_refunded',
+        });
+        expect(refundCreate.mock.invocationCallOrder[0]).toBeLessThan(
+          emailMock.sendRequestClosedEmail.mock.invocationCallOrder[0]
+        );
+      });
+
+      it.each([
+        ['the buyer cancelled', ACCEPTED_AT, 'buyer_cancelled'],
+        ['the seller cancelled', ACCEPTED_AT, 'seller_cancelled'],
+        ['the host never accepted, as with an instant booking', null, 'expired'],
+        ['no reason was recorded', ACCEPTED_AT, null],
+      ])('refunds without an email when %s', async (_case, acceptedAt, reason) => {
+        useCancelledBooking(acceptedAt, reason);
+
+        const res = await postSucceeded();
+
+        expect(res.status).toBe(200);
+        expect(refundCreate).toHaveBeenCalledTimes(1);
+        expect(emailMock.sendRequestClosedEmail).not.toHaveBeenCalled();
+      });
+
+      it('sends no email when the refund did not go through', async () => {
+        useCancelledBooking(ACCEPTED_AT, 'expired');
+        refundCreate.mockResolvedValueOnce(refundWithStatus('failed'));
+
+        expect((await postSucceeded()).status).toBe(500);
+        expect(emailMock.sendRequestClosedEmail).not.toHaveBeenCalled();
+      });
+
+      it('sends the email on the redelivery when the first send failed', async () => {
+        useCancelledBooking(ACCEPTED_AT, 'expired');
+        emailMock.sendRequestClosedEmail.mockRejectedValueOnce(new Error('Resend is down'));
+
+        expect((await postSucceeded()).status).toBe(500);
+        refundCreate.mockRejectedValueOnce(
+          new Stripe.errors.StripeInvalidRequestError({
+            type: 'invalid_request_error',
+            code: 'charge_already_refunded',
+            message: 'Charge ch_test_1 has already been refunded.',
+          })
+        );
+        expect((await postSucceeded()).status).toBe(200);
+
+        expect(refundCreate.mock.calls[1]).toEqual(refundCreate.mock.calls[0]);
+        const [first, second] = emailMock.sendRequestClosedEmail.mock.calls;
+        expect(second).toEqual(first);
+      });
+
+      it('returns 500 when the booking cannot be read after the refund', async () => {
+        useSupabase({
+          rpcResult: rpcOutcome('cancelled_before_payment'),
+          bookingResult: { data: null, error: { message: 'connection reset' } },
+        });
+
+        expect((await postSucceeded()).status).toBe(500);
+        expect(refundCreate).toHaveBeenCalledTimes(1);
+      });
     });
   });
 
