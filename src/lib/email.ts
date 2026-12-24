@@ -23,6 +23,20 @@ export interface BookingCancellationEmailData extends BookingConfirmationEmailDa
 const DEFAULT_FROM_EMAIL = 'onboarding@resend.dev';
 
 /**
+ * Resend's shared test sender delivers only to the Resend account's own
+ * address and answers 403 for anyone else. Retrying cannot change that. From
+ * any other sender, the same error means the domain is not verified yet.
+ */
+function isRefusedByTestSender(
+  from: string,
+  error: { name: string; statusCode: number | null }
+): boolean {
+  return (
+    /@resend\.dev>?$/i.test(from) && error.name === 'validation_error' && error.statusCode === 403
+  );
+}
+
+/**
  * Resend error messages can echo the recipient address, and the errors thrown
  * here end up in log lines. Strip anything address-shaped before it does.
  */
@@ -89,7 +103,8 @@ interface OutgoingEmail {
 /**
  * Send every message, then throw the first failure in list order. All sends
  * are attempted first so one failure never stops the other email going out.
- * Returns `false` when RESEND_API_KEY is not configured (logged, non-fatal).
+ * Returns `false`, logged and non-fatal, when RESEND_API_KEY is not configured
+ * or when Resend's test sender cannot deliver to a recipient.
  */
 async function sendAll(
   messages: OutgoingEmail[],
@@ -109,13 +124,22 @@ async function sendAll(
     )
   );
 
-  results.forEach((result, index) => {
-    if (result.error) {
-      throw new Error(
-        `Failed to send ${messages[index].label} email: ${redactEmails(result.error.message)}`
-      );
+  let refused = false;
+  results.forEach(({ error }, index) => {
+    if (!error) {
+      return;
     }
+    const { label } = messages[index];
+    if (!isRefusedByTestSender(from, error)) {
+      throw new Error(`Failed to send ${label} email: ${redactEmails(error.message)}`);
+    }
+    refused = true;
+    log('warn', 'email.recipient_refused', { bookingId, label });
   });
+
+  if (refused) {
+    return false;
+  }
 
   log('info', sent.event, { bookingId, ...sent.meta });
   return true;
@@ -127,8 +151,8 @@ async function sendAll(
  * the Seller a "new booking" notice.
  *
  * Returns `true` when both emails were accepted by Resend, `false` when
- * RESEND_API_KEY is not configured (logged, and the booking is already
- * confirmed so retrying cannot fix a config gap).
+ * RESEND_API_KEY is not configured or the test sender cannot deliver to a
+ * recipient (logged; retrying cannot fix either).
  *
  * Throws when a Resend API call itself fails — that is a transient condition
  * worth surfacing as a non-2xx so Stripe retries and the send gets another
@@ -187,9 +211,9 @@ export async function sendBookingConfirmationEmail(
  * voice ("you cancelled" vs "the other party cancelled").
  *
  * Follows the same contract as `sendBookingConfirmationEmail`: returns `true`
- * when both emails were accepted, `false` when RESEND_API_KEY is not
- * configured (logged, non-fatal), and throws when a Resend API call fails so
- * the caller can surface a non-2xx. Duplicate sends are deduped by the
+ * when both emails were accepted, `false` when they cannot be delivered with
+ * the current configuration (logged, non-fatal), and throws when a Resend API
+ * call fails so the caller can surface a non-2xx. Duplicate sends are deduped by the
  * per-recipient idempotency keys below.
  */
 export async function sendCancellationEmails(
@@ -261,8 +285,8 @@ function renderRequestEmail(
  * the Seller that a request needs an answer by `respondBy`.
  *
  * Same contract as `sendBookingConfirmationEmail`: `true` when both emails
- * were accepted, `false` when Resend is not configured, throws when a send
- * fails. Repeats are deduped by the per-recipient idempotency keys.
+ * were accepted, `false` when the configuration cannot deliver them, throws when
+ * a send fails. Repeats are deduped by the per-recipient idempotency keys.
  */
 export async function sendBookingRequestEmails(
   data: BookingConfirmationEmailData & { respondBy: string }

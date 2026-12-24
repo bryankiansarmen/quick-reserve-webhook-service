@@ -576,3 +576,66 @@ describe('email logging', () => {
     expect((error as Error).message).not.toContain('@example.com');
   });
 });
+
+describe('when the resend.dev test sender refuses a recipient', () => {
+  const refused = {
+    data: null,
+    error: {
+      message: 'You can only send testing emails to your own email address (owner@example.com).',
+      statusCode: 403,
+      name: 'validation_error',
+    },
+  };
+  const accepted = { data: { id: 'x' }, error: null };
+
+  beforeEach(() => resendMock.getResend.mockReturnValue(resendInstance));
+  afterEach(() => vi.restoreAllMocks());
+
+  it('returns false instead of throwing', async () => {
+    send.mockResolvedValueOnce(refused).mockResolvedValueOnce(accepted);
+
+    await expect(sendBookingConfirmationEmail(data)).resolves.toBe(false);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('recognises the test sender with a display name', async () => {
+    process.env.FROM_EMAIL = 'Quick Reserve <onboarding@resend.dev>';
+    send.mockResolvedValueOnce(accepted).mockResolvedValueOnce(refused);
+
+    await expect(sendBookingConfirmationEmail(data)).resolves.toBe(false);
+  });
+
+  it('still throws when the other send fails for another reason', async () => {
+    send.mockResolvedValueOnce(refused).mockResolvedValueOnce({
+      data: null,
+      error: { message: 'too many requests', statusCode: 429, name: 'rate_limit_exceeded' },
+    });
+
+    await expect(sendBookingConfirmationEmail(data)).rejects.toThrow('seller confirmation');
+  });
+
+  it('still throws for the same error from a custom sender', async () => {
+    process.env.FROM_EMAIL = 'bookings@example.com';
+    send.mockResolvedValueOnce(refused).mockResolvedValueOnce(accepted);
+
+    await expect(sendBookingConfirmationEmail(data)).rejects.toThrow('buyer confirmation');
+  });
+
+  it('logs the refusal without any address, and does not log the emails as sent', async () => {
+    const lines: string[] = [];
+    for (const method of ['log', 'warn', 'error'] as const) {
+      vi.spyOn(console, method).mockImplementation((line) => void lines.push(String(line)));
+    }
+    send.mockResolvedValueOnce(refused).mockResolvedValueOnce(accepted);
+
+    await sendBookingConfirmationEmail(data);
+
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toMatchObject({
+      level: 'warn',
+      event: 'email.recipient_refused',
+      meta: { bookingId: 'booking-123', label: 'buyer confirmation' },
+    });
+    expect(lines[0]).not.toContain('@');
+  });
+});

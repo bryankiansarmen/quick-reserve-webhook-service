@@ -475,6 +475,15 @@ describe('POST /webhooks/stripe', () => {
       expect(emailMock.sendBookingConfirmationEmail).toHaveBeenCalledTimes(1);
     });
 
+    it('acks the webhook when the confirmation email cannot be delivered', async () => {
+      useSupabase({ rpcResult: rpcOutcome('confirmed') });
+      emailMock.sendBookingConfirmationEmail.mockResolvedValueOnce(false);
+
+      const res = await postSucceeded();
+
+      expect(res.status).toBe(200);
+    });
+
     it('acks the webhook when a missing buyer email makes the email un-sendable', async () => {
       useSupabase({
         rpcResult: rpcOutcome('confirmed'),
