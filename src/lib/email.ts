@@ -317,18 +317,42 @@ const REQUEST_CLOSED_MESSAGES = {
     "The host didn't respond in time. Your card was not charged and the hold will be released.",
   payment_failed:
     "We couldn't complete the payment in time. Your card was not charged and the hold will be released.",
+  payment_refunded:
+    "Your payment didn't reach us in time, so the booking is not confirmed. We are refunding the full amount to your card.",
+};
+
+/** The reasons that follow an accepted request, so the Seller is emailed too. */
+const UNCONFIRMED_SELLER_EMAILS = {
+  // The buyer was not charged: this email is sent only after the payment
+  // intent was cancelled.
+  payment_failed: {
+    label: 'seller unpaid request',
+    outcome:
+      "the payment couldn't be completed, so the booking is not confirmed. The buyer was not charged.",
+    keyPrefix: 'booking-request-unpaid-seller',
+  },
+  // The buyer was charged, and this email is sent only after the refund.
+  payment_refunded: {
+    label: 'seller refunded request',
+    outcome:
+      "the payment didn't reach us in time, so the booking is not confirmed. The buyer is being refunded in full.",
+    keyPrefix: 'booking-request-refunded-seller',
+  },
 };
 
 /**
  * Tell the Buyer that their request was declined, went unanswered, or was
- * accepted but could not be charged. When the Seller had accepted it, they are
- * told too, since they are otherwise left expecting a booking.
+ * accepted but could not be charged, or was paid too late and is being
+ * refunded. When the Seller had accepted it, they are told too, since they are
+ * otherwise left expecting a booking.
  *
  * Same contract as `sendBookingRequestEmails`: both emails are sent before
  * either failure is thrown, and repeats are deduped by the idempotency keys.
  */
 export async function sendRequestClosedEmail(
-  data: BookingConfirmationEmailData & { reason: 'declined' | 'expired' | 'payment_failed' }
+  data: BookingConfirmationEmailData & {
+    reason: 'declined' | 'expired' | 'payment_failed' | 'payment_refunded';
+  }
 ): Promise<boolean> {
   const message = REQUEST_CLOSED_MESSAGES[data.reason];
   const messages: OutgoingEmail[] = [
@@ -342,16 +366,19 @@ export async function sendRequestClosedEmail(
         paragraphs: [message],
       }),
       text: `${message} Listing: ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
-      idempotencyKey: `booking-request-closed-${data.bookingId}`,
+      // A refund has its own key, so it is never deduped against an earlier closed email.
+      idempotencyKey:
+        data.reason === 'payment_refunded'
+          ? `booking-request-refunded-buyer-${data.bookingId}`
+          : `booking-request-closed-${data.bookingId}`,
     },
   ];
 
-  if (data.reason === 'payment_failed') {
-    // The buyer was not charged: this email is sent only after the payment
-    // intent was cancelled.
-    const sellerMessage = `You accepted ${data.buyerName}'s request, but the payment couldn't be completed, so the booking is not confirmed. The buyer was not charged.`;
+  if (data.reason === 'payment_failed' || data.reason === 'payment_refunded') {
+    const { label, outcome, keyPrefix } = UNCONFIRMED_SELLER_EMAILS[data.reason];
+    const sellerMessage = `You accepted ${data.buyerName}'s request, but ${outcome}`;
     messages.push({
-      label: 'seller unpaid request',
+      label,
       to: data.sellerEmail,
       subject: `Booking not confirmed: ${data.listingTitle}`,
       html: renderRequestEmail(data, {
@@ -360,7 +387,7 @@ export async function sendRequestClosedEmail(
         paragraphs: [sellerMessage],
       }),
       text: `${sellerMessage} Listing: ${data.listingTitle}. Booking ref: ${data.bookingId}.`,
-      idempotencyKey: `booking-request-unpaid-seller-${data.bookingId}`,
+      idempotencyKey: `${keyPrefix}-${data.bookingId}`,
     });
   }
 

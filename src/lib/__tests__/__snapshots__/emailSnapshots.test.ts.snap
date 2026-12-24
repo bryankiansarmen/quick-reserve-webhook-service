@@ -150,6 +150,35 @@ exports[`email output is pinned > request closed emails for payment_failed 1`] =
 ]
 `;
 
+exports[`email output is pinned > request closed emails for payment_refunded 1`] = `
+[
+  [
+    {
+      "from": "onboarding@resend.dev",
+      "html": "<div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;"><h1 style="color: #4f46e5;">Request closed</h1><p>Hi Buyer &lt;i&gt;User&lt;/i&gt;,</p><p>Your payment didn&#39;t reach us in time, so the booking is not confirmed. We are refunding the full amount to your card.</p><table style="border-collapse: collapse; margin: 16px 0; width: 100%;"><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Listing</td><td style="padding: 8px; border-bottom: 1px solid #eee;">&lt;b&gt;Loft &amp; Co&lt;/b&gt;</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Start</td><td style="padding: 8px; border-bottom: 1px solid #eee;">Aug 1, 2026, 6:00 PM GMT+8</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">End</td><td style="padding: 8px; border-bottom: 1px solid #eee;">Aug 1, 2026, 8:00 PM GMT+8</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Total</td><td style="padding: 8px; border-bottom: 1px solid #eee;">$85.00</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Booking ref</td><td style="padding: 8px; border-bottom: 1px solid #eee;">booking-123</td></tr></table></div>",
+      "subject": "Booking request closed: <b>Loft & Co</b>",
+      "text": "Your payment didn't reach us in time, so the booking is not confirmed. We are refunding the full amount to your card. Listing: <b>Loft & Co</b>. Booking ref: booking-123.",
+      "to": "buyer@example.com",
+    },
+    {
+      "idempotencyKey": "booking-request-refunded-buyer-booking-123",
+    },
+  ],
+  [
+    {
+      "from": "onboarding@resend.dev",
+      "html": "<div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1a1a1a;"><h1 style="color: #4f46e5;">Booking not confirmed</h1><p>Hi Seller O&#39;Neil,</p><p>You accepted Buyer &lt;i&gt;User&lt;/i&gt;&#39;s request, but the payment didn&#39;t reach us in time, so the booking is not confirmed. The buyer is being refunded in full.</p><table style="border-collapse: collapse; margin: 16px 0; width: 100%;"><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Listing</td><td style="padding: 8px; border-bottom: 1px solid #eee;">&lt;b&gt;Loft &amp; Co&lt;/b&gt;</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Start</td><td style="padding: 8px; border-bottom: 1px solid #eee;">Aug 1, 2026, 6:00 PM GMT+8</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">End</td><td style="padding: 8px; border-bottom: 1px solid #eee;">Aug 1, 2026, 8:00 PM GMT+8</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Total</td><td style="padding: 8px; border-bottom: 1px solid #eee;">$85.00</td></tr><tr><td style="padding: 8px; border-bottom: 1px solid #eee; font-weight: bold;">Booking ref</td><td style="padding: 8px; border-bottom: 1px solid #eee;">booking-123</td></tr></table></div>",
+      "subject": "Booking not confirmed: <b>Loft & Co</b>",
+      "text": "You accepted Buyer <i>User</i>'s request, but the payment didn't reach us in time, so the booking is not confirmed. The buyer is being refunded in full. Listing: <b>Loft & Co</b>. Booking ref: booking-123.",
+      "to": "seller@example.com",
+    },
+    {
+      "idempotencyKey": "booking-request-refunded-seller-booking-123",
+    },
+  ],
+]
+`;
+
 exports[`email output is pinned > request sent emails 1`] = `
 [
   [
